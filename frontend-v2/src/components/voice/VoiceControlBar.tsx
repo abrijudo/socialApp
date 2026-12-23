@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocalParticipant, useRoomContext } from '@livekit/components-react';
 import { useKrispNoiseFilter } from '@livekit/components-react/krisp';
 import { isKrispNoiseFilterSupported } from '@livekit/krisp-noise-filter';
-import { LocalTrack, ParticipantEvent, Track } from 'livekit-client';
+import { LocalTrack, ParticipantEvent, RoomEvent, Track } from 'livekit-client';
+import { toast } from 'sonner';
 import { Mic, MicOff, MonitorOff, MonitorUp, PhoneOff, RefreshCw, Video, VideoOff } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Toggle } from '@/components/ui/toggle';
@@ -34,7 +35,7 @@ import { useAppStore } from '@/store/useAppStore';
 // ─────────────────────────────────────────────────────────────────────────────
 
 const ICON_TOGGLE_CLASS =
-  'size-9 shrink-0 rounded-lg border border-border/60 bg-background/80 p-0 data-[state=on]:bg-muted';
+  'size-9 shrink-0 rounded-lg border border-border/60 bg-background/80 p-0 data-[state=on]:bg-muted motion-safe:active:scale-[0.97] motion-safe:transition-[color,background-color,transform] motion-safe:duration-150 motion-safe:ease-[cubic-bezier(0.23,1,0.32,1)]';
 
 const SPEAKING_THRESHOLD = 0.018;
 const RELEASE_TAIL_MS = 140;
@@ -56,7 +57,7 @@ async function stopTracksAndDispose(
   tracks: LocalTrack[],
   capture?: ElectronScreenCaptureResult,
 ): Promise<void> {
-  await capture?.disposeWasapi?.();
+  await capture?.disposeWasapi?.().catch(() => undefined);
   for (const track of tracks) {
     try { track.stop(); } catch { /* noop */ }
   }
@@ -65,42 +66,6 @@ async function stopTracksAndDispose(
 // ─────────────────────────────────────────────────────────────────────────────
 // ScreenShareMenu — sub-component
 // ─────────────────────────────────────────────────────────────────────────────
-
-interface ScreenShareMenuProps {
-  menuRef: React.RefObject<HTMLDivElement | null>;
-  onStop: () => void;
-  onChange: () => void;
-}
-
-function ScreenShareMenu({ menuRef, onStop, onChange }: ScreenShareMenuProps) {
-  return (
-    <div
-      ref={menuRef}
-      role="menu"
-      aria-label="Opciones de transmisión"
-      className="absolute bottom-full left-1/2 z-50 mb-2 w-48 -translate-x-1/2 rounded-lg border border-border bg-background shadow-lg"
-    >
-      <button
-        type="button"
-        role="menuitem"
-        className="flex w-full items-center gap-2 rounded-t-lg px-3 py-2.5 text-sm text-red-400 hover:bg-muted"
-        onClick={onStop}
-      >
-        <MonitorOff className="size-4" aria-hidden />
-        Dejar de transmitir
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        className="flex w-full items-center gap-2 rounded-b-lg px-3 py-2.5 text-sm hover:bg-muted"
-        onClick={onChange}
-      >
-        <RefreshCw className="size-4" aria-hidden />
-        Cambiar transmisión
-      </button>
-    </div>
-  );
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // VoiceControlBar
@@ -132,11 +97,10 @@ export function VoiceControlBar({ className }: { className?: string }) {
   // Declarado antes de cualquier función que lo use para evitar referencias
   // a variables de estado antes de su inicialización.
 
-  const [screenShareMenuOpen, setScreenShareMenuOpen] = useState(false);
-  const screenShareMenuRef    = useRef<HTMLDivElement>(null);
   const [electronPickerOpen, setElectronPickerOpen]   = useState(false);
   const electronShareIntentRef = useRef<'start' | 'change'>('start');
   const wasapiDisposeRef       = useRef<(() => Promise<void>) | null>(null);
+  const sharingBusy = useRef(false);
 
   // ── Krisp noise filter ────────────────────────────────────────────────────
   const {
@@ -315,21 +279,6 @@ export function VoiceControlBar({ className }: { className?: string }) {
 
   // ── Cerrar menú al hacer click fuera ─────────────────────────────────────
 
-  useEffect(() => {
-    if (!screenShareMenuOpen) return;
-
-    const handleClickOutside = (e: MouseEvent): void => {
-      if (
-        screenShareMenuRef.current != null &&
-        !screenShareMenuRef.current.contains(e.target as Node)
-      ) {
-        setScreenShareMenuOpen(false);
-      }
-    };
-
-    document.addEventListener('pointerdown', handleClickOutside);
-    return () => { document.removeEventListener('pointerdown', handleClickOutside); };
-  }, [screenShareMenuOpen]);
 
   // ── Microphone ────────────────────────────────────────────────────────────
 
@@ -358,6 +307,12 @@ export function VoiceControlBar({ className }: { className?: string }) {
 
   // ── Screen share helpers ──────────────────────────────────────────────────
 
+  useEffect(() => {
+    const onDisconnected = () => { void runWasapiDispose().catch(() => undefined); };
+    room.on?.(RoomEvent.Disconnected, onDisconnected);
+    return () => { room.off?.(RoomEvent.Disconnected, onDisconnected); };
+  }, [room, runWasapiDispose]);
+
   const unpublishScreenShareAudioIfPublished = useCallback(async (): Promise<void> => {
     const track = localParticipant.getTrackPublication(Track.Source.ScreenShareAudio)?.track;
     if (track == null) return;
@@ -375,15 +330,63 @@ export function VoiceControlBar({ className }: { className?: string }) {
       return Number(isAudio(b)) - Number(isAudio(a));
     });
 
-    for (const track of ordered) {
-      const opts =
-        track.source === Track.Source.ScreenShareAudio
-          ? electronNativeScreenAudioPublishOptions
-          : screenSharePublishOptions;
-      await localParticipant.publishTrack(track, opts);
+    const published: LocalTrack[] = [];
+    try {
+      for (const track of ordered) {
+        const opts =
+          track.source === Track.Source.ScreenShareAudio
+            ? electronNativeScreenAudioPublishOptions
+            : screenSharePublishOptions;
+        await localParticipant.publishTrack(track, opts);
+        published.push(track);
+      }
+    } catch (error) {
+      await Promise.allSettled(published.map((track) => localParticipant.unpublishTrack(track, true)));
+      throw error;
     }
+    const display = ordered.find((track) => track.source === Track.Source.ScreenShare);
+    const audio = ordered.find((track) => track.source === Track.Source.ScreenShareAudio);
+    const onEnded = () => {
+      if (audio) void localParticipant.unpublishTrack(audio, true).catch(() => undefined);
+      if (display && localParticipant.getTrackPublication(Track.Source.ScreenShare)?.track === display) {
+        setLocalScreenShareEnabled(false);
+      }
+    };
+    display?.mediaStreamTrack?.addEventListener?.('ended', onEnded, { once: true });
     setLocalScreenShareEnabled(true);
   }, [localParticipant, setLocalScreenShareEnabled]);
+
+  // Keep the old capture alive until the new tracks are ready. If publishing fails,
+  // re-publish any retained tracks rather than making the user share again.
+  const replaceScreenShareTracks = useCallback(async (nextTracks: LocalTrack[], restoreOldAudio = true) => {
+    const current = [Track.Source.ScreenShareAudio, Track.Source.ScreenShare]
+      .map((source) => localParticipant.getTrackPublication(source)?.track)
+      .filter((track): track is LocalTrack => track instanceof LocalTrack);
+    const removed: LocalTrack[] = [];
+    try {
+      for (const track of current) {
+        await localParticipant.unpublishTrack(track, false);
+        removed.push(track);
+      }
+      await publishLocalScreenShareTracks(nextTracks);
+    } catch (error) {
+      const restore = removed.filter((track) =>
+        track.mediaStreamTrack.readyState !== 'ended' &&
+        (restoreOldAudio || track.source !== Track.Source.ScreenShareAudio));
+      const restored = await Promise.allSettled(restore.map((track) => localParticipant.publishTrack(track,
+        track.source === Track.Source.ScreenShareAudio
+          ? electronNativeScreenAudioPublishOptions
+          : screenSharePublishOptions)));
+      for (const [index, track] of restore.entries()) {
+        if (restored[index].status === 'rejected') track.stop();
+      }
+      for (const track of removed) {
+        if (!restore.includes(track)) track.stop();
+      }
+      throw error;
+    }
+    await stopTracksAndDispose(current);
+  }, [localParticipant, publishLocalScreenShareTracks]);
 
   /**
    * Captura desde una fuente Electron y publica los tracks resultantes.
@@ -391,51 +394,88 @@ export function VoiceControlBar({ className }: { className?: string }) {
    */
   const captureElectronAndPublish = useCallback(async (
     payload: ElectronShareConfirmPayload,
+    change: boolean,
   ): Promise<void> => {
     let capture: ElectronScreenCaptureResult;
+    let previousLoopbackStopped = false;
     try {
       capture = await createLocalScreenShareTracksFromElectronSource(payload.sourceId, {
         captureAudio: payload.captureAudio,
         kind:         payload.kind,
         processId:    payload.processId,
+        beforeStartLoopback: async () => {
+          if (!wasapiDisposeRef.current) return;
+          previousLoopbackStopped = true;
+          await runWasapiDispose();
+          await unpublishScreenShareAudioIfPublished();
+        },
       });
     } catch (e) {
       console.warn('[VoiceControlBar] Error al capturar escritorio en Electron:', e);
+      toast.error(change ? 'No se pudo abrir la nueva fuente.' : 'No se pudo capturar la pantalla.');
       return;
     }
 
     if (capture.tracks == null || capture.tracks.length === 0) return;
 
     try {
-      await publishLocalScreenShareTracks(capture.tracks);
-      wasapiDisposeRef.current = capture.disposeWasapi ?? null;
+      if (change) {
+        await replaceScreenShareTracks(capture.tracks, !previousLoopbackStopped);
+        if (!previousLoopbackStopped) await runWasapiDispose().catch(() => undefined);
+      } else {
+        await publishLocalScreenShareTracks(capture.tracks);
+      }
+      if (capture.missingRequestedAudio) toast.warning('Se comparte el vídeo, pero esta fuente no pudo enviar audio.');
+      const dispose = capture.disposeWasapi;
+      if (dispose) {
+        const video = capture.tracks.find((track) => track.source === Track.Source.ScreenShare)?.mediaStreamTrack;
+        const clean = () => {
+          if (wasapiDisposeRef.current === wrappedDispose) wasapiDisposeRef.current = null;
+          void wrappedDispose().catch(() => undefined);
+        };
+        let disposed = false;
+        const wrappedDispose = async () => {
+          if (disposed) return;
+          disposed = true;
+          video?.removeEventListener?.('ended', clean);
+          room.off?.(RoomEvent.Disconnected, clean);
+          await dispose();
+        };
+        wasapiDisposeRef.current = wrappedDispose;
+        if (video?.readyState === 'ended') clean();
+        else {
+          video?.addEventListener?.('ended', clean, { once: true });
+          room.on?.(RoomEvent.Disconnected, clean);
+        }
+      }
     } catch (e) {
       console.warn('[VoiceControlBar] Error al publicar captura Electron:', e);
       await stopTracksAndDispose(capture.tracks, capture);
+      toast.error('No se pudo enviar la transmisión.');
     }
-  }, [publishLocalScreenShareTracks]);
+  }, [publishLocalScreenShareTracks, replaceScreenShareTracks, room, runWasapiDispose, unpublishScreenShareAudioIfPublished]);
 
   const startScreenShareWeb = useCallback(async (): Promise<void> => {
+    if (sharingBusy.current) return;
+    sharingBusy.current = true;
     let tracks: LocalTrack[] | null = null;
     try {
       tracks = await createLocalScreenShareTracks(screenShareCaptureOptions);
+      if (tracks?.length) await publishLocalScreenShareTracks(tracks);
     } catch (e) {
-      console.warn('[VoiceControlBar] Error al iniciar pantalla compartida:', e);
-      return;
-    }
-    if (tracks == null || tracks.length === 0) return;
-
-    try {
-      await publishLocalScreenShareTracks(tracks);
-    } catch (e) {
-      console.warn('[VoiceControlBar] Error al publicar pantalla compartida:', e);
-      await stopTracksAndDispose(tracks);
+      if (tracks) await stopTracksAndDispose(tracks);
+      if (!(e instanceof DOMException && e.name === 'NotAllowedError')) {
+        toast.error('No se pudo compartir pantalla.');
+      }
+      console.warn('[VoiceControlBar] Error al compartir pantalla:', e);
+    } finally {
+      sharingBusy.current = false;
     }
   }, [publishLocalScreenShareTracks]);
 
   const stopScreenShare = useCallback(async (): Promise<void> => {
     try {
-      await runWasapiDispose();
+      await runWasapiDispose().catch(() => undefined);
       await unpublishScreenShareAudioIfPublished();
       await localParticipant.setScreenShareEnabled(false);
       setLocalScreenShareEnabled(false);
@@ -453,7 +493,7 @@ export function VoiceControlBar({ className }: { className?: string }) {
 
   const handleScreenShareButton = useCallback((): void => {
     if (isScreenShareEnabled) {
-      setScreenShareMenuOpen((prev) => !prev);
+      void stopScreenShare();
       return;
     }
     if (isElectronRuntime()) {
@@ -462,62 +502,44 @@ export function VoiceControlBar({ className }: { className?: string }) {
     } else {
       void startScreenShareWeb();
     }
-  }, [isScreenShareEnabled, startScreenShareWeb]);
-
-  const handleStopScreenShare = useCallback((): void => {
-    setScreenShareMenuOpen(false);
-    void stopScreenShare();
-  }, [stopScreenShare]);
+  }, [isScreenShareEnabled, startScreenShareWeb, stopScreenShare]);
 
   const handleChangeScreenShare = useCallback((): void => {
-    setScreenShareMenuOpen(false);
     if (isElectronRuntime()) {
       electronShareIntentRef.current = 'change';
       setElectronPickerOpen(true);
       return;
     }
 
+    if (sharingBusy.current) return;
+    sharingBusy.current = true;
     void (async () => {
       let newTracks: LocalTrack[] | null = null;
       try {
         newTracks = await createLocalScreenShareTracks(screenShareCaptureOptions);
-      } catch {
-        return;
-      }
-      if (newTracks == null || newTracks.length === 0) return;
-
-      try {
-        await unpublishScreenShareAudioIfPublished();
-        await localParticipant.setScreenShareEnabled(false);
-        await publishLocalScreenShareTracks(newTracks);
+        if (newTracks?.length) await replaceScreenShareTracks(newTracks);
       } catch (e) {
-        console.warn('[VoiceControlBar] Error al cambiar pantalla compartida:', e);
-        await stopTracksAndDispose(newTracks);
+        if (newTracks) await stopTracksAndDispose(newTracks);
+        if (!(e instanceof DOMException && e.name === 'NotAllowedError')) {
+          toast.error('No se pudo cambiar la fuente.');
+        }
+      } finally {
+        sharingBusy.current = false;
       }
     })();
-  }, [localParticipant, publishLocalScreenShareTracks, unpublishScreenShareAudioIfPublished]);
+  }, [replaceScreenShareTracks]);
 
   const onElectronPickerConfirm = useCallback(async (
     payload: ElectronShareConfirmPayload,
   ): Promise<void> => {
-    await runWasapiDispose();
-
-    if (electronShareIntentRef.current === 'change') {
-      try {
-        await unpublishScreenShareAudioIfPublished();
-        await localParticipant.setScreenShareEnabled(false);
-      } catch (e) {
-        console.warn('[VoiceControlBar] Error en teardown de pantalla anterior (Electron):', e);
-      }
+    if (sharingBusy.current) return;
+    sharingBusy.current = true;
+    try {
+      await captureElectronAndPublish(payload, electronShareIntentRef.current === 'change');
+    } finally {
+      sharingBusy.current = false;
     }
-
-    await captureElectronAndPublish(payload);
-  }, [
-    captureElectronAndPublish,
-    localParticipant,
-    runWasapiDispose,
-    unpublishScreenShareAudioIfPublished,
-  ]);
+  }, [captureElectronAndPublish]);
 
   // ── Krisp AI toggle ───────────────────────────────────────────────────────
 
@@ -527,10 +549,7 @@ export function VoiceControlBar({ className }: { className?: string }) {
         await setNoiseFilterEnabled(false);
         return;
       }
-      if (!isMicrophoneEnabled) {
-        await localParticipant.setMicrophoneEnabled(true, micCaptureOpts);
-        setLocalVoiceMuted(false);
-      }
+      if (!isMicrophoneEnabled) return;
       await applyKrispToMic();
     } catch (error) {
       console.error('[Krisp] Toggle error:', error);
@@ -539,9 +558,6 @@ export function VoiceControlBar({ className }: { className?: string }) {
     applyKrispToMic,
     isMicrophoneEnabled,
     isNoiseFilterEnabled,
-    localParticipant,
-    micCaptureOpts,
-    setLocalVoiceMuted,
     setNoiseFilterEnabled,
   ]);
 
@@ -594,7 +610,7 @@ export function VoiceControlBar({ className }: { className?: string }) {
             <button
               type="button"
               onClick={() => { void handleAiToggle(); }}
-              disabled={isNoiseFilterPending || !isNoiseFilterSupported}
+              disabled={isNoiseFilterPending || !isNoiseFilterSupported || (!isMicrophoneEnabled && !isNoiseFilterEnabled)}
               aria-label={
                 !isNoiseFilterSupported
                   ? 'Supresión de ruido IA no soportada'
@@ -609,7 +625,7 @@ export function VoiceControlBar({ className }: { className?: string }) {
                 isNoiseFilterEnabled
                   ? 'bg-primary text-primary-foreground'
                   : 'bg-background/80 text-muted-foreground hover:bg-muted',
-                (isNoiseFilterPending || !isNoiseFilterSupported) &&
+                (isNoiseFilterPending || !isNoiseFilterSupported || (!isMicrophoneEnabled && !isNoiseFilterEnabled)) &&
                   'cursor-not-allowed opacity-50',
               )}
             >
@@ -647,10 +663,8 @@ export function VoiceControlBar({ className }: { className?: string }) {
                 type="button"
                 onClick={handleScreenShareButton}
                 aria-label={
-                  isScreenShareEnabled ? 'Opciones de transmisión' : 'Compartir pantalla'
+                  isScreenShareEnabled ? 'Dejar de compartir pantalla' : 'Compartir pantalla'
                 }
-                aria-expanded={isScreenShareEnabled ? screenShareMenuOpen : undefined}
-                aria-haspopup={isScreenShareEnabled ? 'menu' : undefined}
                 className={cn(
                   ICON_TOGGLE_CLASS,
                   'inline-flex items-center justify-center',
@@ -665,7 +679,7 @@ export function VoiceControlBar({ className }: { className?: string }) {
             </TooltipTrigger>
             <TooltipContent side="top">
               {isScreenShareEnabled
-                ? 'Cambiar o detener la transmisión.'
+                ? 'Dejar de compartir pantalla'
                 : isElectronRuntime()
                   ? TOOLTIP_SCREEN_SHARE_ELECTRON
                   : TOOLTIP_SCREEN_SHARE_WEB}
@@ -678,14 +692,21 @@ export function VoiceControlBar({ className }: { className?: string }) {
             onConfirm={(payload) => { void onElectronPickerConfirm(payload); }}
           />
 
-          {screenShareMenuOpen && (
-            <ScreenShareMenu
-              menuRef={screenShareMenuRef}
-              onStop={handleStopScreenShare}
-              onChange={handleChangeScreenShare}
-            />
-          )}
         </div>
+
+        {isScreenShareEnabled ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="icon"
+            className={ICON_TOGGLE_CLASS}
+            onClick={handleChangeScreenShare}
+            aria-label="Cambiar ventana o pantalla"
+            title="Cambiar ventana o pantalla"
+          >
+            <RefreshCw className="size-4" aria-hidden />
+          </Button>
+        ) : null}
 
         {/* Colgar */}
         <Button

@@ -246,7 +246,7 @@ export function DmChatArea({ dmChannelId }: DmChatAreaProps) {
     st.setDmMessagesLoadingOlder(dmChannelId, true)
     try {
       const data = await apiGetJson<DmMessagesResponse>(
-        `/api/dm/${dmChannelId}/messages?limit=50&before=${encodeURIComponent(oldest.created_at)}`,
+        `/api/dm/${dmChannelId}/messages?limit=50&before=${encodeURIComponent(oldest.created_at)}&beforeId=${encodeURIComponent(oldest.id)}`,
         accessToken,
       )
       st.prependDmChannelMessages(dmChannelId, data.messages ?? [], data.hasMore)

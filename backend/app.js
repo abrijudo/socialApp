@@ -34,7 +34,12 @@ app.use((req, res, next) => {
   }
 });
 
-app.use(express.json({ limit: '1mb', type: (req) => req.originalUrl !== '/api/dm' }));
+const jsonBody = express.json({ limit: '1mb', type: (req) => req.originalUrl !== '/api/dm' });
+app.use((req, res, next) => {
+  // /api/upload lee su propio cuerpo, con un límite mayor y solo tras autenticar.
+  if (/^\/api\/upload\/?$/i.test(req.path)) return next();
+  return jsonBody(req, res, next);
+});
 
 /** Health check (p. ej. `wait-on` en `npm run electron:dev`) — responde antes del resto de `/api`. */
 app.get('/api/health', (req, res) => {
@@ -43,6 +48,8 @@ app.get('/api/health', (req, res) => {
 
 if (serveFrontendV2) {
   app.use(express.static(frontendV2Dist));
+  // El build usa rutas relativas (las necesita Electron): en /join/:code piden /join/assets/…
+  app.use('/join', express.static(frontendV2Dist, { index: false, redirect: false }));
 }
 app.use('/api', apiRouter);
 

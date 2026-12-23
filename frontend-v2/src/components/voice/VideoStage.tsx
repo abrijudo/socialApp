@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ParticipantTile, useTracks } from '@livekit/components-react'
+import { AudioTrack, ParticipantTile, useTracks } from '@livekit/components-react'
 import { Track } from 'livekit-client'
 import {
   EyeOff,
@@ -60,7 +60,7 @@ function applyVolumeToTransmission(track: unknown, nextVolume: number) {
   const source = t.source
   const wantsScreenAudio = source === Track.Source.ScreenShare
   const wantedSource = wantsScreenAudio ? Track.Source.ScreenShareAudio : Track.Source.Microphone
-  let changedAny = false
+
 
   for (const pub of audioPubs.values()) {
     const p = pub as {
@@ -71,21 +71,10 @@ function applyVolumeToTransmission(track: unknown, nextVolume: number) {
     if (!audioTrack || typeof audioTrack.setVolume !== 'function') continue
     if (p.source === wantedSource) {
       audioTrack.setVolume(nextVolume)
-      changedAny = true
+
     }
   }
 
-  // Fallback: si no hay fuente esperada, aplicamos a cualquier audio remoto del participante.
-  if (!changedAny) {
-    for (const pub of audioPubs.values()) {
-      const p = pub as {
-        audioTrack?: { setVolume?: (v: number) => void }
-      }
-      const audioTrack = p.audioTrack
-      if (!audioTrack || typeof audioTrack.setVolume !== 'function') continue
-      audioTrack.setVolume(nextVolume)
-    }
-  }
 }
 
 async function requestTileFullscreen(el: HTMLDivElement | null) {
@@ -131,9 +120,12 @@ export function VideoStage() {
     [
       { source: Track.Source.Camera, withPlaceholder: false },
       { source: Track.Source.ScreenShare, withPlaceholder: false },
+      { source: Track.Source.ScreenShareAudio, withPlaceholder: false },
+      { source: Track.Source.Microphone, withPlaceholder: false },
     ],
     { onlySubscribed: false },
   )
+  const remoteScreenAudio = useTracks([Track.Source.ScreenShareAudio], { onlySubscribed: true })
   const tracks = useMemo(
     () => rawTracks.filter(isRenderableVideoTrackRef),
     [rawTracks],
@@ -192,59 +184,18 @@ export function VideoStage() {
     }
   }, [])
 
-  useEffect(() => {
-    setVolumesByTrack((prev) => {
-      const next: Record<string, number> = {}
-      for (const track of tracks) {
-        const key = trackVolumeKey(track)
-        next[key] = typeof prev[key] === 'number' ? prev[key] : 1
-      }
 
-      const prevKeys = Object.keys(prev)
-      const nextKeys = Object.keys(next)
-      if (prevKeys.length !== nextKeys.length) return next
-
-      for (const key of nextKeys) {
-        if (prev[key] !== next[key]) return next
-      }
-
-      // Evita re-render infinito cuando useTracks devuelve nuevas referencias
-      // pero el contenido efectivo de volúmenes no cambió.
-      return prev
-    })
-  }, [tracks])
-
-  const appliedVolumesRef = useRef<Record<string, number>>({})
   useEffect(() => {
     for (const track of tracks) {
       const key = trackVolumeKey(track)
       const userVol = typeof volumesByTrack[key] === 'number' ? volumesByTrack[key] : 1
       const effective =
         isScreenShare(track) && screenViewingByKey[key] !== true ? 0 : userVol
-      if (appliedVolumesRef.current[key] === effective) continue
-      appliedVolumesRef.current[key] = effective
       applyVolumeToTransmission(track, effective)
     }
-  }, [tracks, volumesByTrack, screenViewingByKey])
+  }, [rawTracks, tracks, volumesByTrack, screenViewingByKey])
 
-  useEffect(() => {
-    if (!pinnedTrackKey) return
-    const stillExists = tracks.some((track) => trackVolumeKey(track) === pinnedTrackKey)
-    if (!stillExists) {
-      setPinnedTrackKey(null)
-    }
-  }, [tracks, pinnedTrackKey])
 
-  /** Si deja de verse una pantalla compartida que estaba fijada, quitamos el pin. */
-  useEffect(() => {
-    if (!pinnedTrackKey) return
-    if (screenViewingByKey[pinnedTrackKey] !== true) {
-      const pinnedIsScreen = tracks.some(
-        (t) => trackVolumeKey(t) === pinnedTrackKey && isScreenShare(t),
-      )
-      if (pinnedIsScreen) setPinnedTrackKey(null)
-    }
-  }, [screenViewingByKey, pinnedTrackKey, tracks])
 
   useEffect(() => {
     return () => {
@@ -387,8 +338,8 @@ export function VideoStage() {
 
         {screenFit && viewingScreen ? (
           <div
-            className={`absolute top-2 left-2 z-20 transition-opacity duration-200 ${
-              showControls ? 'opacity-100' : 'pointer-events-none opacity-0'
+            className={`absolute top-2 left-2 z-20 transition-opacity duration-150 motion-reduce:transition-none ${
+              showControls ? 'opacity-100' : 'pointer-events-none opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
             }`}
           >
             <Button
@@ -412,18 +363,19 @@ export function VideoStage() {
         {/* Pin + pantalla completa */}
         {screenConcealed ? null : (
           <div
-            className={`absolute top-2 right-2 z-20 flex items-center gap-1 transition-opacity duration-200 ${
-              showControls ? 'opacity-100' : 'pointer-events-none opacity-0'
+            className={`absolute top-2 right-2 z-20 flex items-center gap-1 transition-opacity duration-150 motion-reduce:transition-none ${
+              showControls ? 'opacity-100' : 'pointer-events-none opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
             }`}
           >
             <button
               type="button"
-              className={`inline-flex h-8 w-8 items-center justify-center rounded-md border text-foreground ${
+              className={`inline-flex size-9 pointer-coarse:size-11 items-center justify-center rounded-md border text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${
                 isPinned
                   ? 'border-primary bg-primary/80'
                   : 'border-border/50 bg-background/70 hover:bg-background/90'
               }`}
               aria-label={isPinned ? 'Desfijar' : 'Fijar'}
+              aria-pressed={isPinned}
               title={isPinned ? 'Desfijar' : 'Fijar como principal'}
               onClick={(e) => {
                 e.stopPropagation()
@@ -434,7 +386,7 @@ export function VideoStage() {
             </button>
             <button
               type="button"
-              className="text-foreground border-border/50 bg-background/70 hover:bg-background/90 inline-flex h-8 w-8 items-center justify-center rounded-md border"
+              className="text-foreground border-border/50 bg-background/70 hover:bg-background/90 inline-flex size-9 pointer-coarse:size-11 items-center justify-center rounded-md border focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
               aria-label="Pantalla completa"
               title="Pantalla completa"
               onClick={(e) => {
@@ -451,14 +403,14 @@ export function VideoStage() {
         {/* Barra inferior: nombre + volumen (no en transmisión oculta) */}
         {screenConcealed ? null : (
           <div
-            className={`text-foreground/90 border-border/50 bg-background/75 absolute right-2 bottom-2 left-2 z-20 flex items-center gap-1.5 rounded-md border px-2 py-1 transition-opacity duration-200 ${
-              showControls ? 'opacity-100' : 'pointer-events-none opacity-0'
+            className={`text-foreground/90 border-border/50 bg-background/75 absolute right-2 bottom-2 left-2 z-20 flex items-center gap-1.5 rounded-md border px-2 py-1 transition-opacity duration-150 motion-reduce:transition-none ${
+              showControls ? 'opacity-100' : 'pointer-events-none opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
             }`}
           >
             <span className="min-w-0 flex-1 truncate text-xs opacity-80">{participantLabel}</span>
             <button
               type="button"
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm"
+              className="inline-flex size-9 pointer-coarse:size-11 shrink-0 items-center justify-center rounded-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
               aria-label={
                 isMuted
                   ? `Activar audio de ${participantLabel}`
@@ -500,7 +452,7 @@ export function VideoStage() {
               onPointerDown={(e) => e.stopPropagation()}
               aria-label={`Volumen de transmisión de ${participantLabel}`}
               title="Volumen de transmisión"
-              className="h-1.5 w-24 accent-primary"
+              className="h-6 w-24 accent-primary pointer-coarse:h-11 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
             />
           </div>
         )}
@@ -515,6 +467,15 @@ export function VideoStage() {
       className={`lk-video-stage flex h-full min-h-0 w-full min-w-0 flex-1 overflow-hidden bg-black ${padClass}`}
       aria-label="Rejilla de vídeo"
     >
+      <div hidden>
+        {remoteScreenAudio
+          .filter((audio) => audio.source === Track.Source.ScreenShareAudio && !audio.participant.isLocal)
+          .map((audio) => {
+            const video = tracks.find((track) => isScreenShare(track) && track.participant.identity === audio.participant.identity)
+            if (!video || screenViewingByKey[trackVolumeKey(video)] !== true) return null
+            return <AudioTrack key={audio.publication.trackSid} trackRef={audio} volume={volumesByTrack[trackVolumeKey(video)] ?? 1} />
+          })}
+      </div>
       {gridTracks.length === 1 ? (
         <div className="flex h-full min-h-0 w-full flex-1" role="list">
           {renderTile(gridTracks[0], 0)}

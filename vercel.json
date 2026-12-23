@@ -14,6 +14,14 @@
       "destination": "/frontend-v2/dist/krisp/:path*"
     },
     {
+      "source": "/join/assets/:path*",
+      "destination": "/frontend-v2/dist/assets/:path*"
+    },
+    {
+      "source": "/join/krisp/:path*",
+      "destination": "/frontend-v2/dist/krisp/:path*"
+    },
+    {
       "source": "/:path*",
       "destination": "/frontend-v2/dist/index.html"
     }

@@ -177,11 +177,12 @@ export function VideoStageHost({
               'bg-background flex min-w-0 flex-col overflow-hidden',
               isFloatingMode
                 ? cn(
-                    'fixed right-6 z-[200] flex w-72 sm:w-80 max-h-[50vh] flex-col rounded-xl border border-border shadow-2xl',
+                    'fixed right-4 sm:right-6 z-[200] flex w-[min(18rem,calc(100%-2rem))] sm:w-80 max-h-[50dvh] flex-col rounded-xl border border-border shadow-2xl',
                     floatingBottomClass,
                   )
                 : 'relative flex w-full min-w-0 shrink-0 flex-col',
             )}
+            id="voice-video-panel"
             style={!isFloatingMode ? { height: stageHeight } : undefined}
             data-voice-video-dock
           >
@@ -192,7 +193,8 @@ export function VideoStageHost({
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="text-muted-foreground hover:text-foreground size-6"
+                  className="text-muted-foreground hover:text-foreground size-9 pointer-coarse:size-11"
+                  aria-label="Ocultar panel de vídeo"
                   onClick={() => setIsVideoStageOpen(false)}
                 >
                   <X className="size-4" aria-hidden />
@@ -226,8 +228,27 @@ export function VideoStageHost({
             <div
               role="separator"
               aria-orientation="horizontal"
+              aria-label="Altura del panel de vídeo"
+              aria-controls="voice-video-panel"
+              aria-valuemin={VIDEO_STAGE_MIN}
+              aria-valuemax={Math.max(VIDEO_STAGE_MIN, Math.round(window.innerHeight * VIDEO_STAGE_MAX_VH))}
+              aria-valuenow={stageHeight}
+              aria-valuetext={`${stageHeight} píxeles`}
+              onKeyDown={(e) => {
+                const max = Math.max(VIDEO_STAGE_MIN, Math.round(window.innerHeight * VIDEO_STAGE_MAX_VH))
+                let next: number
+                if (e.key === 'ArrowUp') next = stageHeight - 24
+                else if (e.key === 'ArrowDown') next = stageHeight + 24
+                else if (e.key === 'Home') next = VIDEO_STAGE_MIN
+                else if (e.key === 'End') next = max
+                else return
+                e.preventDefault()
+                next = Math.min(Math.max(next, VIDEO_STAGE_MIN), max)
+                setStageHeight(next)
+                persistVideoHeight(next)
+              }}
               tabIndex={0}
-              className="group border-border flex h-3 shrink-0 cursor-row-resize touch-none select-none items-center justify-center border-y bg-muted/30 transition-colors hover:bg-muted"
+              className="group border-border flex h-3 shrink-0 cursor-row-resize touch-none select-none items-center justify-center border-y bg-muted/30 transition-colors hover:bg-muted pointer-coarse:h-7 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring motion-reduce:transition-none"
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}

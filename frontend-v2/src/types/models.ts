@@ -69,8 +69,9 @@ export interface DmChannelSummary {
 /** Respuesta de GET /api/bootstrap */
 export interface BootstrapPayload {
   profile: Profile
-  server: Server
-  membership: { role: ServerRole }
+  servers?: Server[]
+  server: Server | null
+  membership: { role: ServerRole } | null
   members: ServerMember[]
   channels: Channel[]
   /** Misma forma que GET /api/dm; incluido en el bootstrap para un solo round-trip. */

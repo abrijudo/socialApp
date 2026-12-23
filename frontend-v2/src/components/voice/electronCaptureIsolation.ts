@@ -28,6 +28,6 @@
 export type ElectronDesktopCaptureKind = 'window' | 'screen'
 
 /** Ventana: vídeo por GUM+chromeMediaSourceId; audio por WASAPI aparte. Pantalla: puede usarse displayMedia. */
-export function useChromeDesktopMediaForKind(kind: ElectronDesktopCaptureKind): boolean {
+export function shouldUseChromeDesktopMediaForKind(kind: ElectronDesktopCaptureKind): boolean {
   return kind === 'window'
 }

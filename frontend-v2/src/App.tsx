@@ -1,10 +1,9 @@
-import { useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
 import { Loader2 } from 'lucide-react'
-import { AppLayout } from '@/components/layout/AppLayout'
+import { GuestSignIn } from '@/components/layout/GuestSignIn'
+import { InvitationEntry } from '@/components/layout/InvitationEntry'
+import { routeInvitation } from '@/lib/invitations'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { Toaster } from '@/components/ui/sonner'
 import { SOCIALAPP_USER_KEY } from '@/lib/constants'
 import { isElectronAppShell } from '@/lib/electron'
@@ -16,10 +15,12 @@ import { applyUiThemeToDocument } from '@/lib/uiTheme'
 
 /** No usamos `react-router`: un solo árbol (`AppLayout`). Si en el futuro añades rutas en Electron con `file://`, usa `HashRouter` en lugar de `BrowserRouter`. */
 
+const AppLayout = lazy(() => import('@/components/layout/AppLayout').then((module) => ({ default: module.AppLayout })))
+
 function readStoredUsernameHint(): string {
   try {
     const raw = localStorage.getItem(SOCIALAPP_USER_KEY)
-    if (!raw) return ''
+    if (!raw) return localStorage.getItem('session-display-name')?.trim() || ''
     const o = JSON.parse(raw) as { username?: string }
     return typeof o.username === 'string' ? o.username : ''
   } catch {
@@ -35,7 +36,7 @@ function App() {
   const initialBootDone = useAppStore((s) => s.initialBootDone)
   const uiTheme = useAppStore((s) => s.uiTheme)
 
-  const [usernameInput, setUsernameInput] = useState('')
+  const [usernameInput, setUsernameInput] = useState(readStoredUsernameHint)
 
   useLayoutEffect(() => {
     applyUiThemeToDocument(uiTheme)
@@ -50,13 +51,6 @@ function App() {
     return scheduleVoiceModulePrefetch()
   }, [initialBootDone])
 
-  useEffect(() => {
-    if (needsUsername) {
-      const hint = readStoredUsernameHint()
-      setUsernameInput((prev) => prev || hint)
-    }
-  }, [needsUsername])
-
   const showSpinner =
     sessionInitializing && !needsUsername && !initialBootDone
 
@@ -65,62 +59,21 @@ function App() {
   if (showSpinner) {
     body = (
       <div className="bg-background text-muted-foreground flex min-h-0 flex-1 flex-col items-center justify-center gap-3 pt-safe pb-safe">
-        <Loader2 className="text-primary size-10 animate-spin" aria-hidden />
+        <Loader2 className="text-primary size-10 motion-safe:animate-spin" aria-hidden />
         <p className="text-sm">Cargando sesión…</p>
       </div>
     )
   } else if (needsUsername) {
     body = (
-      <div className="bg-background flex min-h-0 flex-1 items-center justify-center p-6 pt-safe pb-safe">
-        <Card className="border-border w-full max-w-md shadow-md">
-          <CardHeader>
-            <CardTitle className="font-heading">Entrar</CardTitle>
-            <CardDescription>
-              Elige un nombre de usuario (2–20 caracteres, letras, números, . _ -). Se usará una
-              sesión anónima de Supabase como en la app clásica.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form
-              className="space-y-4"
-              onSubmit={(e) => {
-                e.preventDefault()
-                void initializeSession({ interactiveUsername: usernameInput.trim() })
-              }}
-            >
-              {sessionError ? (
-                <p className="text-destructive text-sm" role="alert">
-                  {sessionError}
-                </p>
-              ) : null}
-              <div className="space-y-2">
-                <Label htmlFor="username">Nombre de usuario</Label>
-                <Input
-                  id="username"
-                  name="username"
-                  autoComplete="username"
-                  placeholder="tu_nombre"
-                  value={usernameInput}
-                  onChange={(e) => setUsernameInput(e.target.value)}
-                  minLength={2}
-                  maxLength={20}
-                  required
-                />
-              </div>
-              <Button type="submit" className="w-full" disabled={sessionInitializing}>
-                {sessionInitializing ? (
-                  <>
-                    <Loader2 className="mr-2 size-4 animate-spin" aria-hidden />
-                    Conectando…
-                  </>
-                ) : (
-                  'Continuar'
-                )}
-              </Button>
-            </form>
-          </CardContent>
-        </Card>
-      </div>
+      <GuestSignIn
+        hasInvitation={Boolean(routeInvitation(window.location.pathname))}
+        sessionError={sessionError}
+        sessionInitializing={sessionInitializing}
+        usernameInput={usernameInput}
+        onSubmit={(username) => { void initializeSession({ interactiveUsername: username }) }}
+        onUsernameChange={setUsernameInput}
+        onAccountVerified={() => { void initializeSession() }}
+      />
     )
   } else if (sessionError && !initialBootDone) {
     body = (
@@ -134,7 +87,14 @@ function App() {
       </div>
     )
   } else if (initialBootDone) {
-    body = <AppLayout />
+    body = (
+      <>
+        <InvitationEntry />
+        <Suspense fallback={<p role="status" className="text-muted-foreground m-auto px-4 py-6 text-sm">Abriendo Social Club.</p>}>
+          <AppLayout />
+        </Suspense>
+      </>
+    )
   } else {
     body = (
       <div className="bg-background text-muted-foreground flex min-h-0 flex-1 items-center justify-center pt-safe pb-safe text-sm">

@@ -2,7 +2,7 @@ import type { LocalTrack } from 'livekit-client'
 import { LocalAudioTrack, LocalVideoTrack, Track, TrackInvalidError } from 'livekit-client'
 import {
   type ElectronDesktopCaptureKind,
-  useChromeDesktopMediaForKind,
+  shouldUseChromeDesktopMediaForKind,
 } from '@/components/voice/electronCaptureIsolation'
 import { createWasapiAppLoopbackMediaStreamTrack } from '@/components/voice/electronWasapiPcmToMediaTrack'
 import { buildDisplayMediaStreamOptions } from '@/components/voice/screenShareDisplayMedia'
@@ -19,6 +19,8 @@ export type ElectronScreenCaptureResult = {
   tracks: LocalTrack[]
   /** Solo ventana + WASAPI: detener binario y cerrar pista sintética */
   disposeWasapi?: () => Promise<void>
+  /** The selected source could only be captured without the requested audio. */
+  missingRequestedAudio?: boolean
 }
 
 function localTracksFromScreenStream(stream: MediaStream, captureAudio: boolean): LocalTrack[] {
@@ -57,10 +59,12 @@ export async function createLocalScreenShareTracksFromElectronSource(
     kind: ElectronDesktopCaptureKind
     /** PID Windows (ProcessList); requerido para audio de ventana sin loopback del sistema */
     processId?: string | null
+    /** Native loopback supports one capture. Switch only after validating the new video. */
+    beforeStartLoopback?: () => Promise<void>
   },
 ): Promise<ElectronScreenCaptureResult> {
   const api = typeof window !== 'undefined' ? window.electronAPI : undefined
-  const chromeOnly = useChromeDesktopMediaForKind(opts.kind)
+  const chromeOnly = shouldUseChromeDesktopMediaForKind(opts.kind)
   /** PID Windows (trim); evita truthy con espacios */
   const processId = String(opts.processId ?? '').trim()
 
@@ -82,7 +86,14 @@ export async function createLocalScreenShareTracksFromElectronSource(
       const screenVideo = new LocalVideoTrack(videoTracks[0], undefined, false)
       screenVideo.source = Track.Source.ScreenShare
 
-      const { mediaStreamTrack, dispose } = await createWasapiAppLoopbackMediaStreamTrack(processId)
+      await opts.beforeStartLoopback?.()
+      let loopback: Awaited<ReturnType<typeof createWasapiAppLoopbackMediaStreamTrack>>
+      try {
+        loopback = await createWasapiAppLoopbackMediaStreamTrack(processId)
+      } catch {
+        return { tracks: [screenVideo], missingRequestedAudio: true }
+      }
+      const { mediaStreamTrack, dispose } = loopback
       void mediaStreamTrack.applyConstraints(nativeScreenShareAudioTrackConstraints).catch(() => {})
       const screenAudio = new LocalAudioTrack(
         mediaStreamTrack,
@@ -107,7 +118,7 @@ export async function createLocalScreenShareTracksFromElectronSource(
     )
     const stream = await getElectronDesktopUserMedia(sourceId, false)
     const tracks = localTracksFromScreenStream(stream, false)
-    return { tracks }
+    return { tracks, missingRequestedAudio: true }
   }
 
   /** Sin WASAPI (p. ej. preload roto): nunca mezclar audio de Chromium para ventana — es loopback de sistema. */
@@ -116,7 +127,7 @@ export async function createLocalScreenShareTracksFromElectronSource(
       '[electron] Ventana con PID pero sin IPC WASAPI; solo vídeo. Comprueba preload / application-loopback.',
     )
     const stream = await getElectronDesktopUserMedia(sourceId, false)
-    return { tracks: localTracksFromScreenStream(stream, false) }
+    return { tracks: localTracksFromScreenStream(stream, false), missingRequestedAudio: true }
   }
 
   if (!chromeOnly && typeof api?.armDisplayMediaPick === 'function') {

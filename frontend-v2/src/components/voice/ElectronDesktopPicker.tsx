@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { ElectronDesktopSourceInfo } from '@/types/electron-ambient'
 import { Button } from '@/components/ui/button'
 import {
@@ -11,11 +11,12 @@ import {
 } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
 
+type SourceKind = 'window' | 'screen'
+
 export type ElectronShareConfirmPayload = {
   sourceId: string
-  kind: 'window' | 'screen'
+  kind: SourceKind
   captureAudio: boolean
-  /** PID para WASAPI (ventana); si falta y hay audio, solo vídeo */
   processId?: string
 }
 
@@ -27,153 +28,148 @@ type Props = {
 
 export function ElectronDesktopPicker({ open, onOpenChange, onConfirm }: Props) {
   const [sources, setSources] = useState<ElectronDesktopSourceInfo[]>([])
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [tab, setTab] = useState<'window' | 'screen'>('window')
-  const [captureAudio, setCaptureAudio] = useState(true)
+  const [selection, setSelection] = useState<{ id: string; audio: boolean } | null>(null)
+  const [tab, setTab] = useState<SourceKind>('window')
 
-  const loadSources = useCallback(async () => {
-    if (!window.electronAPI?.getDesktopSources) return
-    setLoading(true)
-    setError(null)
-    try {
-      const list = await window.electronAPI.getDesktopSources({
-        types: ['window', 'screen'],
-        thumbnailSize: { width: 360, height: 200 },
-      })
-      setSources(list)
-      const firstOfTab = list.find((s) => s.sourceType === tab)
-      setSelectedId(firstOfTab?.id ?? list[0]?.id ?? null)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'No se pudieron listar ventanas')
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    const load = async () => {
+      setLoading(true)
       setSources([])
-    } finally {
-      setLoading(false)
+      setSelection(null)
+      setTab('window')
+      setError(null)
+      try {
+        const api = window.electronAPI
+        if (!api?.getDesktopSources) throw new Error('No se pudieron abrir las fuentes de captura.')
+        const list = await api.getDesktopSources({
+          types: ['window', 'screen'],
+          thumbnailSize: { width: 360, height: 200 },
+        })
+        if (!cancelled) setSources(list)
+      } catch {
+        if (!cancelled) setError('No se pudieron cargar las fuentes. Cierra el selector e inténtalo de nuevo.')
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
     }
-  }, [tab])
-
-  useEffect(() => {
-    if (!open) return
-    void loadSources()
-  }, [open, loadSources])
-
-  useEffect(() => {
-    if (!open) return
-    const first = sources.find((s) => s.sourceType === tab)
-    if (first) setSelectedId(first.id)
-    else setSelectedId(sources[0]?.id ?? null)
-  }, [tab, sources, open])
+    void load()
+    return () => { cancelled = true }
+  }, [open])
 
   const filtered = sources.filter((s) => s.sourceType === tab)
-  const selected = sources.find((s) => s.id === selectedId)
+  const selected = filtered.find((s) => s.id === selection?.id)
+  const processId = selected?.sourceType === 'window' ? selected.processId?.trim() : undefined
+  const canShareAudio = Boolean(
+    processId && /^([1-9][0-9]*)$/.test(processId) &&
+    window.electronAPI?.platform === 'win32' &&
+    typeof window.electronAPI?.startAppLoopbackAudio === 'function',
+  )
+
+  const selectTab = (next: SourceKind) => {
+    if (next === tab) return
+    setTab(next)
+    setSelection(null)
+  }
 
   const handleConfirm = () => {
-    if (!selectedId || !selected) return
+    if (loading || !selected) return
     onConfirm({
-      sourceId: selectedId,
+      sourceId: selected.id,
       kind: selected.sourceType,
-      captureAudio: selected.sourceType === 'window' && captureAudio,
-      processId: selected.sourceType === 'window' ? selected.processId : undefined,
+      captureAudio: canShareAudio && selection?.audio === true,
+      processId: canShareAudio ? processId : undefined,
     })
     onOpenChange(false)
   }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[min(90vh,720px)] max-w-[min(96vw,920px)] gap-0 overflow-hidden p-0 sm:max-w-[min(96vw,920px)]">
-        <DialogHeader className="border-border border-b px-4 py-3">
+      <DialogContent className="flex max-h-[min(94dvh,720px)] max-w-[min(96vw,920px)] flex-col gap-0 overflow-y-auto p-0 motion-reduce:animate-none sm:max-w-[min(96vw,920px)]">
+        <DialogHeader className="shrink-0 border-b border-border px-4 py-3 pr-12">
           <DialogTitle>Compartir pantalla</DialogTitle>
-          <DialogDescription>
-            Elige una ventana o pantalla. Esta ventana de la app no aparece en la lista. En Windows, el audio de
-            «Ventana» usa captura WASAPI por PID cuando hay PID disponible; si no, solo vídeo para evitar el loopback
-            del sistema (voces de la llamada).
-          </DialogDescription>
+          <DialogDescription>Elige una fuente. La ventana de Social Club no aparece en la lista.</DialogDescription>
         </DialogHeader>
 
-        <div className="border-border flex gap-1 border-b px-2 pt-2">
+        <div className="flex shrink-0 gap-1 border-b border-border p-2" role="group" aria-label="Tipo de fuente">
           <Button
             type="button"
             variant={tab === 'window' ? 'secondary' : 'ghost'}
-            size="sm"
-            className="rounded-b-none"
-            onClick={() => setTab('window')}
-          >
-            Ventanas
-          </Button>
+            className="h-10"
+            aria-pressed={tab === 'window'}
+            onClick={() => selectTab('window')}
+          >Ventanas</Button>
           <Button
             type="button"
             variant={tab === 'screen' ? 'secondary' : 'ghost'}
-            size="sm"
-            className="rounded-b-none"
-            onClick={() => setTab('screen')}
-          >
-            Pantallas
-          </Button>
+            className="h-10"
+            aria-pressed={tab === 'screen'}
+            onClick={() => selectTab('screen')}
+          >Pantallas</Button>
         </div>
 
-        <div className="max-h-[420px] min-h-[240px] overflow-y-auto p-3">
-          {loading && <p className="text-muted-foreground text-sm">Cargando miniaturas…</p>}
-          {error && <p className="text-destructive text-sm">{error}</p>}
+        <div className="min-h-24 flex-1 overflow-y-auto p-3" aria-busy={loading}>
+          {loading && <p role="status" className="text-sm text-muted-foreground">Cargando fuentes…</p>}
+          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           {!loading && !error && filtered.length === 0 && (
-            <p className="text-muted-foreground text-sm">No hay fuentes en esta categoría.</p>
+            <p className="text-sm text-muted-foreground">No hay fuentes en esta categoría.</p>
           )}
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4" role="group" aria-label="Fuentes disponibles">
             {filtered.map((src) => (
               <button
                 key={src.id}
                 type="button"
-                onClick={() => setSelectedId(src.id)}
+                aria-pressed={selected?.id === src.id}
+                onClick={() => {
+                  if (selection?.id !== src.id) setSelection({ id: src.id, audio: false })
+                }}
                 className={cn(
-                  'flex flex-col gap-1 rounded-lg border p-1.5 text-left text-xs transition-colors',
-                  selectedId === src.id
-                    ? 'border-primary ring-1 ring-primary'
-                    : 'border-border hover:bg-muted/60',
+                  'min-w-0 flex flex-col gap-1 rounded-lg border p-1.5 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+                  selected?.id === src.id ? 'border-primary ring-1 ring-primary' : 'border-border hover:bg-muted/60',
                 )}
               >
                 <div className="bg-muted relative aspect-video w-full overflow-hidden rounded-md">
                   {src.thumbnailDataUrl ? (
-                    <img
-                      src={src.thumbnailDataUrl}
-                      alt=""
-                      className="size-full object-cover"
-                    />
+                    <img src={src.thumbnailDataUrl} alt="" className="size-full object-contain" />
                   ) : (
-                    <div className="text-muted-foreground flex size-full items-center justify-center text-[10px]">
+                    <div className="flex size-full items-center justify-center text-[10px] text-muted-foreground">
                       Sin vista previa
                     </div>
                   )}
                 </div>
-                <span className="line-clamp-2 leading-tight font-medium">{src.name}</span>
+                <span className="line-clamp-2 break-all font-medium leading-tight">{src.name}</span>
               </button>
             ))}
           </div>
         </div>
 
-        {tab === 'window' && (
-          <label className="text-muted-foreground flex cursor-pointer items-center gap-2 border-border border-t px-4 py-2 text-xs">
-            <input
-              type="checkbox"
-              checked={captureAudio}
-              onChange={(e) => setCaptureAudio(e.target.checked)}
-              className="accent-primary"
-            />
-            Incluir audio de la aplicación (WASAPI por PID en Windows; requiere que aparezca el PID en la lista)
-          </label>
-        )}
-        {tab === 'screen' && (
-          <p className="text-muted-foreground border-border border-t px-4 py-2 text-xs">
-            Pantalla completa: el audio puede incluir todo el sistema. Para menos eco, preferible ventana o
-            auriculares.
-          </p>
-        )}
+        <div className="shrink-0 border-t border-border px-4 py-2 text-sm text-muted-foreground">
+          {tab === 'screen' ? (
+            <p>La pantalla completa se comparte sin audio del sistema.</p>
+          ) : canShareAudio && selection ? (
+            <label className="flex min-h-8 cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={selection.audio}
+                onChange={(e) => setSelection({ id: selection.id, audio: e.target.checked })}
+                className="size-4 shrink-0 accent-primary"
+              />
+              Incluir el audio de esta aplicación
+            </label>
+          ) : (
+            <p>{selected ? 'El audio no está disponible para esta ventana. Se compartirá solo el vídeo.' : 'Elige una ventana para ver si permite compartir su audio.'}</p>
+          )}
+        </div>
 
-        <DialogFooter className="border-border border-t px-4 py-3">
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+        <DialogFooter className="shrink-0 border-t border-border px-4 py-3">
+          <Button type="button" className="h-10" variant="outline" onClick={() => onOpenChange(false)}>
             Cancelar
           </Button>
-          <Button type="button" disabled={!selectedId} onClick={handleConfirm}>
-            Transmitir
+          <Button type="button" className="h-10 motion-safe:transition-transform motion-safe:duration-[140ms] motion-safe:active:scale-[0.975]" disabled={loading || !selected} onClick={handleConfirm}>
+            Compartir
           </Button>
         </DialogFooter>
       </DialogContent>

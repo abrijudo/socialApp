@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { Camera, Loader2, MessageCircle } from 'lucide-react'
 import {
   Dialog,
@@ -11,6 +11,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { apiPostJson } from '@/lib/api'
+import { uploadFileToMessagesMedia } from '@/lib/uploadMessagesMedia'
 import { cn } from '@/lib/utils'
 import { useAppStore } from '@/store/useAppStore'
 import type { DmChannelSummary, Profile, ProfileStatus, ServerMember, ServerRole } from '@/types/models'
@@ -77,22 +78,17 @@ function rowToProfile(row: Record<string, unknown>): Profile {
   }
 }
 
-function readFileAsDataURL(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const r = new FileReader()
-    r.onload = () => resolve(String(r.result))
-    r.onerror = () => reject(r.error)
-    r.readAsDataURL(file)
-  })
-}
-
 export interface UserProfilePopupProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   userId: string
 }
 
-export function UserProfilePopup({ open, onOpenChange, userId: targetUserId }: UserProfilePopupProps) {
+export function UserProfilePopup(props: UserProfilePopupProps) {
+  return props.open ? <OpenUserProfilePopup key={props.userId} {...props} /> : null
+}
+
+function OpenUserProfilePopup({ open, onOpenChange, userId: targetUserId }: UserProfilePopupProps) {
   const members = useAppStore((s) => s.members)
   const storeProfile = useAppStore((s) => s.profile)
   const onlineUsers = useAppStore((s) => s.onlineUsers)
@@ -104,9 +100,9 @@ export function UserProfilePopup({ open, onOpenChange, userId: targetUserId }: U
   const dmChannels = useAppStore((s) => s.dmChannels)
   const [dmSending, setDmSending] = useState(false)
 
-  const [editDisplayName, setEditDisplayName] = useState('')
-  const [editBio, setEditBio] = useState('')
-  const [editAvatarUrl, setEditAvatarUrl] = useState('')
+  const [displayNameDraft, setEditDisplayName] = useState<string>()
+  const [bioDraft, setEditBio] = useState<string>()
+  const [avatarDraft, setEditAvatarUrl] = useState<string>()
   const [saving, setSaving] = useState(false)
   const [uploadingAvatar, setUploadingAvatar] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -121,13 +117,9 @@ export function UserProfilePopup({ open, onOpenChange, userId: targetUserId }: U
   const displayName = profile?.display_name || profile?.username || `Usuario ${targetUserId.slice(0, 6)}`
   const isSelf = targetUserId === localUserId
 
-  useEffect(() => {
-    if (!open || !isSelf || !profile) return
-    setEditDisplayName(profile.display_name?.trim() || profile.username || '')
-    setEditBio(profile.bio || '')
-    setEditAvatarUrl(profile.avatar_url || '')
-  }, [open, isSelf, profile?.user_id, profile?.display_name, profile?.bio, profile?.avatar_url])
-
+  const editDisplayName = displayNameDraft ?? (profile?.display_name?.trim() || profile?.username || '')
+  const editBio = bioDraft ?? profile?.bio ?? ''
+  const editAvatarUrl = avatarDraft ?? profile?.avatar_url ?? ''
   async function handleAvatarFile(file: File) {
     if (!accessToken) return
     if (!file.type.startsWith('image/')) {
@@ -140,12 +132,7 @@ export function UserProfilePopup({ open, onOpenChange, userId: targetUserId }: U
     }
     setUploadingAvatar(true)
     try {
-      const data = await readFileAsDataURL(file)
-      const { url } = await apiPostJson<{ url: string }>('/api/upload', accessToken, {
-        data,
-        mimeType: file.type,
-        fileName: file.name,
-      })
+      const { url } = await uploadFileToMessagesMedia(file, accessToken)
       setEditAvatarUrl(url)
       toast.success('Foto actualizada (pulsa Guardar para aplicar al perfil)')
     } catch (e) {
@@ -223,7 +210,7 @@ export function UserProfilePopup({ open, onOpenChange, userId: targetUserId }: U
     }
   }
 
-  const avatarPreview = isSelf && editAvatarUrl ? editAvatarUrl : profile?.avatar_url
+  const avatarPreview = isSelf ? editAvatarUrl : profile?.avatar_url
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

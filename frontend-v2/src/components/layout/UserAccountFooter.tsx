@@ -1,3 +1,5 @@
+import { AccountCodeForm } from './AccountCodeForm'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronRight,
@@ -95,9 +97,10 @@ export function UserAccountFooter({ className }: { className?: string }) {
   const setPreferredVoiceMicDeviceId = useAppStore((s) => s.setPreferredVoiceMicDeviceId)
   const setPreferredVoiceSpeakerDeviceId = useAppStore((s) => s.setPreferredVoiceSpeakerDeviceId)
 
+  const [accountLinkOpen, setAccountLinkOpen] = useState(false)
   const [profileOpen, setProfileOpen] = useState(false)
   const [friendsOpen, setFriendsOpen] = useState(false)
-  const [avatarBroken, setAvatarBroken] = useState(false)
+  const [brokenAvatarUrl, setBrokenAvatarUrl] = useState<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [serverSettingsOpen, setServerSettingsOpen] = useState(false)
   const [audioInputs, setAudioInputs] = useState<MediaDeviceInfo[]>([])
@@ -117,12 +120,6 @@ export function UserAccountFooter({ className }: { className?: string }) {
   }, [])
 
   useEffect(() => {
-    if (!menuOpen) {
-      setServerSettingsOpen(false)
-    }
-  }, [menuOpen])
-
-  useEffect(() => {
     if (!menuOpen || !serverSettingsOpen) return undefined
     const nv = navigator.mediaDevices
     if (!nv?.addEventListener) return undefined
@@ -137,11 +134,7 @@ export function UserAccountFooter({ className }: { className?: string }) {
   const handle = profile?.username ?? username ?? '…'
   const status: ProfileStatus = profile?.status ?? 'offline'
   const avatarUrl = profile?.avatar_url?.trim() || ''
-  const showAvatarImg = Boolean(avatarUrl) && !avatarBroken
-
-  useEffect(() => {
-    setAvatarBroken(false)
-  }, [avatarUrl])
+  const showAvatarImg = Boolean(avatarUrl) && brokenAvatarUrl !== avatarUrl
 
   async function handleCopyUsername() {
     const text = typeof handle === 'string' && handle !== '…' ? handle : userId
@@ -184,7 +177,7 @@ export function UserAccountFooter({ className }: { className?: string }) {
                 src={avatarUrl}
                 alt=""
                 className="size-full object-cover"
-                onError={() => setAvatarBroken(true)}
+                onError={() => setBrokenAvatarUrl(avatarUrl)}
               />
             ) : (
               (profile?.display_name || profile?.username || '?').slice(0, 1).toUpperCase()
@@ -206,7 +199,10 @@ export function UserAccountFooter({ className }: { className?: string }) {
             </p>
           </div>
 
-          <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen} modal={false}>
+          <DropdownMenu open={menuOpen} onOpenChange={(open) => {
+            setMenuOpen(open)
+            if (!open) setServerSettingsOpen(false)
+          }} modal={false}>
             <DropdownMenuTrigger asChild>
               <Button
                 type="button"
@@ -384,7 +380,9 @@ export function UserAccountFooter({ className }: { className?: string }) {
                 </DropdownMenuSubContent>
               </DropdownMenuSub>
               <DropdownMenuSeparator />
-              <DropdownMenuItem
+              <DropdownMenuItem onSelect={() => setAccountLinkOpen(true)}>
+                Vincular correo a mi invitado
+              </DropdownMenuItem>              <DropdownMenuItem
                 variant="destructive"
                 onSelect={() => {
                   void logout()
@@ -401,7 +399,15 @@ export function UserAccountFooter({ className }: { className?: string }) {
       {userId ? (
         <UserProfilePopup open={profileOpen} onOpenChange={setProfileOpen} userId={userId} />
       ) : null}
-      <FriendManager open={friendsOpen} onOpenChange={setFriendsOpen} />
+      <Dialog open={accountLinkOpen} onOpenChange={setAccountLinkOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Vincular correo</DialogTitle>
+            <DialogDescription>Confirma un correo nuevo sin cambiar tu usuario ni perder tus servidores. No cierres esta sesión hasta verificarlo.</DialogDescription>
+          </DialogHeader>
+          <AccountCodeForm mode="link" />
+        </DialogContent>
+      </Dialog>      <FriendManager open={friendsOpen} onOpenChange={setFriendsOpen} />
     </>
   )
 }

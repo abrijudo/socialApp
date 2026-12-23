@@ -29,7 +29,7 @@ function displaySiteName(urlStr: string): string {
  * ID del vídeo desde URL pública o de embed (YouTube / youtu.be).
  * Expuesto para heurísticas de layout; el iframe usa `youtube-nocookie.com`.
  */
-export function getYouTubeVideoIdFromPreviewUrl(pageUrl: string): string | null {
+function getYouTubeVideoIdFromPreviewUrl(pageUrl: string): string | null {
   try {
     const u = new URL(pageUrl)
     const host = u.hostname.replace(/^www\./, '')
@@ -121,11 +121,18 @@ export const LinkPreview = memo(function LinkPreview({ url }: { url: string }) {
   const [imgError, setImgError] = useState(false)
   const [imgLoaded, setImgLoaded] = useState(false)
 
-  useEffect(() => {
+  const [previousUrl, setPreviousUrl] = useState(url)
+  const [previousAccessToken, setPreviousAccessToken] = useState(accessToken)
+  if (previousUrl !== url || previousAccessToken !== accessToken) {
+    setPreviousUrl(url)
+    setPreviousAccessToken(accessToken)
     setData(null)
     setImgError(false)
     setImgLoaded(false)
     setLoading(true)
+  }
+
+  useEffect(() => {
     let cancel = false
     const ac = new AbortController()
     const q = resolveApiUrl(`/api/preview?url=${encodeURIComponent(url)}`)
@@ -135,7 +142,6 @@ export const LinkPreview = memo(function LinkPreview({ url }: { url: string }) {
       .then(async (res) => {
         if (!res.ok) {
           if (import.meta.env.DEV) {
-            // eslint-disable-next-line no-console -- depurar preview fallida (401, 5xx, etc.)
             console.debug('[LinkPreview] HTTP', res.status, await res.text().catch(() => ''))
           }
           return null

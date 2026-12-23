@@ -54,24 +54,28 @@ export function usernameFromSupabaseUser(user: User): string {
 async function trySignInAnonymously(
   sb: SupabaseClient,
   usernameRaw: string,
-): Promise<{ session: Session; user: User; username: string } | null> {
-  const username = normalizeUsername(usernameRaw)
-  const { ok, available } = await fetchUsernameAvailable(username)
-  if (!ok || !available) {
-    localStorage.removeItem(SOCIALAPP_USER_KEY)
-    return null
+): Promise<{ session: Session; user: User; username: string }> {
+  const username = usernameRaw.trim()
+  if (!/^[a-zA-Z0-9._-]{2,20}$/.test(username)) {
+    throw new Error('Usa de 2 a 20 caracteres: letras sin tilde, números, punto, guion o guion bajo.')
   }
+  const { ok, available } = await fetchUsernameAvailable(username).catch(() => {
+    throw new Error('No pudimos comprobar el nombre. Revisa tu conexión y reintenta.')
+  })
+  if (!ok) throw new Error('No pudimos comprobar el nombre. Reintenta en unos momentos.')
+  if (!available) throw new Error('Ese nombre ya está en uso. Elige otro.')
   const { data, error } = await sb.auth.signInAnonymously({
     options: { data: { username, display_name: username } },
-  })
-  if (error || !data.session || !data.user) return null
+  }).catch(() => { throw new Error('No pudimos iniciar la sesión de invitado. Reintenta.') })
+  if (error || !data.session || !data.user) {
+    throw new Error('No pudimos iniciar la sesión de invitado. Reintenta.')
+  }
   persistSocialappUser(data.user.id, username)
   return { session: data.session, user: data.user, username }
 }
-
 export type EnsureSessionResult =
   | { kind: 'ready'; session: Session; user: User; username: string }
-  | { kind: 'needs_username' }
+  | { kind: 'needs_username'; warning?: string }
 
 /**
  * Asegura sesión Supabase para el bootstrap de la SPA: reutiliza JWT existente, intenta auth anónima
@@ -98,16 +102,17 @@ export async function ensureSupabaseSession(
     }
   }
 
-  if (options?.interactiveUsername?.trim()) {
-    const signed = await trySignInAnonymously(sb, options.interactiveUsername.trim())
-    if (signed) return { kind: 'ready', ...signed }
-    throw new Error('No se pudo iniciar sesión con ese nombre. Prueba con otro.')
+  if (options?.interactiveUsername !== undefined) {
+    const signed = await trySignInAnonymously(sb, options.interactiveUsername)
+    return { kind: 'ready', ...signed }
   }
 
   const stored = parseSocialappUserRaw()
-  if (stored?.username) {
-    const signed = await trySignInAnonymously(sb, stored.username)
-    if (signed) return { kind: 'ready', ...signed }
+  if (stored?.id) {
+    return {
+      kind: 'needs_username',
+      warning: 'La sesión guardada ya no está disponible. Si continúas, crearás un invitado nuevo; el nombre no recupera la sesión anterior.',
+    }
   }
 
   return { kind: 'needs_username' }

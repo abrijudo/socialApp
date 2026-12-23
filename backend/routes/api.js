@@ -1,14 +1,18 @@
 const express = require('express');
+const { randomBytes } = require('node:crypto');
 const { z } = require('zod');
 const { requireAuth } = require('../middleware/auth');
 const { getLiveKitToken } = require('./token');
 const { getSupabaseAdmin } = require('../services/supabaseAdmin');
-const { uploadMedia, MAX_SIZE, ALLOWED_TYPES } = require('../services/storageService');
+const { createMediaUpload, uploadMedia, MAX_SIZE, ALLOWED_TYPES } = require('../services/storageService');
 const { ensureProfile, getBootstrapPayload } = require('../services/bootstrapService');
 const { listParticipantsByVoiceChannels } = require('../services/voicePresenceService');
 const { buildProfileMap, enrichItems, attachParentMessages, listDmChannelSummaries, MINIMAL_PROFILE_FIELDS } = require('../lib/apiHelpers');
 const { fetchLinkPreview } = require('../services/linkPreviewService');
 const { logPreviewWarn } = require('../lib/previewLogger');
+
+const { applyMessagePage, parseMessagePage } = require('../lib/messagePage');
+const { applyVoiceModeration, canModerateTarget, createVoiceModerationClient } = require('../services/voiceModeration');
 
 const router = express.Router();
 
@@ -51,40 +55,12 @@ const registerSchema = z.object({
   username: z.string().optional(),
 });
 
-function normalizeRegisterUsername(raw) {
-  const cleaned = String(raw ?? '')
-    .trim()
-    .replace(/\s+/g, '')
-    .replace(/[^a-zA-Z0-9._-]/g, '');
-  if (cleaned.length >= 2) return cleaned.slice(0, 20);
-  return `user${Math.random().toString(36).slice(2, 8)}`;
-}
-
-/** Registro con correo ya confirmado (sin depender de la opción "Confirm email" en Supabase). */
-router.post('/register', async (req, res) => {
-  const parsed = registerSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({
-      error: 'Email válido y contraseña de al menos 6 caracteres.',
-    });
+/** El registro legado no tiene verificación ni una interfaz de recuperación. */
+router.post('/register', (req, res) => {
+  if (!registerSchema.safeParse(req.body).success) {
+    return res.status(400).json({ error: 'Solicitud de registro no válida.' });
   }
-  const { email, password } = parsed.data;
-  const username = normalizeRegisterUsername(parsed.data.username);
-  try {
-    const sb = getSupabaseAdmin();
-    const { error } = await sb.auth.admin.createUser({
-      email,
-      password,
-      email_confirm: true,
-      user_metadata: { username },
-    });
-    if (error) {
-      return res.status(400).json({ error: error.message || 'No se pudo crear la cuenta.' });
-    }
-    return res.json({ ok: true });
-  } catch (err) {
-    return handleError(res, err);
-  }
+  return res.status(410).json({ error: 'El registro por correo no está disponible. Entra como invitado.' });
 });
 
 /** Middleware de auth para el resto de rutas */
@@ -106,6 +82,14 @@ function handleError(res, err) {
   const message = err?.message || 'Error interno';
   if (err instanceof ClientError) {
     return res.status(err.statusCode).json({ error: message });
+  }
+  if (err instanceof z.ZodError) {
+    const field = err.issues[0]?.path.join('.');
+    return res.status(400).json({ error: field ? `Datos no válidos: revisa «${field}».` : 'Datos no válidos.' });
+  }
+  // JSON mal formado, o un identificador que Postgres no puede leer (22P02).
+  if (err instanceof SyntaxError || err?.code === '22P02') {
+    return res.status(400).json({ error: 'Datos no válidos.' });
   }
   if (err?.code === 'PGRST116') {
     return res.status(404).json({ error: 'Recurso no encontrado.' });
@@ -189,12 +173,15 @@ router.get('/friends', async (req, res) => {
 
 /** POST /api/friends/request  body: { targetUsername?, targetUserId? } */
 router.post('/friends/request', async (req, res) => {
-  const body = z
+  // safeParse: Express 4 no captura excepciones de handlers async y tumbarían el proceso.
+  const parsed = z
     .object({
       targetUsername: z.string().min(1).max(32).optional(),
       targetUserId: z.string().min(2).max(80).optional(),
     })
-    .parse(req.body || {});
+    .safeParse(req.body || {});
+  if (!parsed.success) return res.status(400).json({ error: 'Solicitud de amistad no válida.' });
+  const body = parsed.data;
   const rawUser = (body.targetUserId && body.targetUserId.trim()) || '';
   const rawName = (body.targetUsername && body.targetUsername.trim()) || '';
   if (!rawUser && !rawName) {
@@ -268,12 +255,14 @@ router.post('/friends/request', async (req, res) => {
 
 /** PATCH /api/friends/respond  body: { friendshipId, action: 'accept' | 'decline' } */
 router.patch('/friends/respond', async (req, res) => {
-  const body = z
+  const parsed = z
     .object({
       friendshipId: z.string().uuid(),
       action: z.enum(['accept', 'decline']),
     })
-    .parse(req.body || {});
+    .safeParse(req.body || {});
+  if (!parsed.success) return res.status(400).json({ error: 'Respuesta a la solicitud no válida.' });
+  const body = parsed.data;
   try {
     const sb = getSupabaseAdmin();
     const { data: row, error: fErr } = await sb
@@ -442,7 +431,8 @@ router.get('/token', async (req, res) => {
 /** Quién está en cada canal de voz (LiveKit), sin unirse a la sala. Miembro del servidor. */
 router.get('/servers/:serverId/voice-participants', async (req, res) => {
   try {
-    const serverId = idSchema.parse(req.params.serverId);
+    res.set('Cache-Control', 'private, no-store');
+    const serverId = z.string().uuid().parse(req.params.serverId);
     await getUserRole(serverId, req.userId);
     const sb = getSupabaseAdmin();
     const { data: channels, error } = await sb
@@ -453,14 +443,50 @@ router.get('/servers/:serverId/voice-participants', async (req, res) => {
       .eq('is_archived', false);
     if (error) throw error;
     const ids = (channels || []).map((c) => c.id).filter(Boolean);
-    const byChannel = await listParticipantsByVoiceChannels(serverId, ids);
-    return res.json({ byChannel });
+    const snapshot = await listParticipantsByVoiceChannels(serverId, ids);
+    const identities = [...new Set(Object.values(snapshot.byChannel).flat().map((p) => p.identity))];
+    const currentMembers = new Set();
+    for (let offset = 0; offset < identities.length; offset += 100) {
+      const { data: members, error: membersError } = await sb
+        .from('server_members')
+        .select('user_id')
+        .eq('server_id', serverId)
+        .in('user_id', identities.slice(offset, offset + 100));
+      if (membersError) throw membersError;
+      for (const member of members || []) currentMembers.add(member.user_id);
+    }
+    const byChannel = Object.fromEntries(Object.entries(snapshot.byChannel).map(
+      ([id, participants]) => [id, participants.filter((p) => currentMembers.has(p.identity))],
+    ));
+    return res.json({ byChannel, unavailableChannelIds: snapshot.unavailableChannelIds });
   } catch (err) {
     return handleError(res, err);
   }
 });
 
-router.post('/upload', async (req, res) => {
+/** Autoriza una subida directa del cliente a Storage; el archivo no pasa por esta API. */
+router.post('/upload/sign', async (req, res) => {
+  try {
+    const parsed = z.object({
+      mimeType: z.string().min(1).max(200),
+      fileName: z.string().max(255).optional(),
+      size: z.number().int().positive(),
+    }).safeParse(req.body || {});
+    if (!parsed.success) throw new ClientError('Solicitud de subida no válida.');
+    const { mimeType, fileName, size } = parsed.data;
+    if (!ALLOWED_TYPES.some((type) => mimeType.startsWith(type))) throw new ClientError('Tipo de archivo no permitido.');
+    if (size > MAX_SIZE) throw new ClientError('Archivo demasiado grande.', 413);
+    return res.json(await createMediaUpload({ fileName, userId: req.userId }));
+  } catch (err) {
+    return handleError(res, err);
+  }
+});
+
+/** Subida antigua a través de la API: la siguen usando las apps de escritorio ya instaladas. */
+/** Base64 ocupa 4/3 del archivo: margen para MAX_SIZE más el resto del JSON. Se lee tras requireAuth. */
+const uploadJson = express.json({ limit: Math.ceil(MAX_SIZE / 3) * 4 + 64 * 1024 });
+
+router.post('/upload', uploadJson, async (req, res) => {
   try {
     const raw = typeof req.body === 'object' ? req.body : {};
     const { data: base64, mimeType, fileName } = z.object({
@@ -495,7 +521,10 @@ router.get('/bootstrap', async (req, res) => {
   try {
     const userId = req.userId;
     const username = z.string().min(2).max(20).parse(String(req.query.username || ''));
-    const payload = await getBootstrapPayload({ userId, username });
+    const requestedServerId = z.string().uuid().optional().parse(req.query.serverId);
+    const preferredServerId = z.string().uuid().optional().parse(req.query.preferredServerId);
+    if (requestedServerId) await requireMember(requestedServerId, userId);
+    const payload = await getBootstrapPayload({ userId, username, requestedServerId, preferredServerId });
     return res.json(payload);
   } catch (err) {
     return handleError(res, err);
@@ -545,21 +574,21 @@ router.post('/servers/:serverId/invitations', async (req, res) => {
     const { serverId } = z.object({ serverId: idSchema }).parse(req.params);
     const body = z.object({
       expiresInHours: z.number().min(1).max(168).optional().default(24),
-      maxUses: z.number().int().min(1).max(100).optional(),
+      maxUses: z.number().int().min(1).max(100).optional().default(5),
     }).parse(req.body || {});
 
     const sb = getSupabaseAdmin();
     await requireMember(serverId, req.userId);
 
     const expiresAt = new Date(Date.now() + body.expiresInHours * 3600 * 1000).toISOString();
-    const code = Math.random().toString(36).slice(2, 10).toUpperCase() + Math.random().toString(36).slice(2, 10).toUpperCase();
+    const code = randomBytes(10).toString('hex').toUpperCase();
 
     const { data, error } = await sb.from('invitations').insert({
       server_id: serverId,
       code,
       created_by: req.userId,
       expires_at: expiresAt,
-      max_uses: body.maxUses || null,
+      max_uses: body.maxUses,
     }).select('id, code, expires_at, max_uses').single();
 
     if (error) throw error;
@@ -573,14 +602,24 @@ router.get('/invitations/:code', async (req, res) => {
   try {
     const { code } = z.object({ code: z.string().min(1).max(20) }).parse(req.params);
     const sb = getSupabaseAdmin();
-    const { data, error } = await sb.from('invitations').select('id, server_id, code, expires_at, max_uses, uses_count').eq('code', String(code).toUpperCase()).single();
-    if (error || !data) throw new Error('Invitación no encontrada.');
-    if (new Date(data.expires_at) < new Date()) throw new Error('Invitación expirada.');
-    if (data.max_uses != null && data.uses_count >= data.max_uses) throw new Error('Invitación agotada.');
+    const { data, error } = await sb.from('invitations')
+      .select('id, server_id, code, expires_at, max_uses, uses_count')
+      .eq('code', code.toUpperCase()).maybeSingle();
+    if (error) throw error;
+    if (!data) throw new ClientError('Invitación no encontrada.', 404);
+
+    const { data: member, error: memberError } = await sb.from('server_members')
+      .select('user_id').eq('server_id', data.server_id).eq('user_id', req.userId).maybeSingle();
+    if (memberError) throw memberError;
+    if (!member && new Date(data.expires_at) <= new Date()) {
+      throw new ClientError('Invitación expirada.', 410);
+    }
+    if (!member && data.max_uses != null && data.uses_count >= data.max_uses) {
+      throw new ClientError('Invitación agotada.', 410);
+    }
 
     const { data: server, error: srvErr } = await sb.from('servers').select('id, name').eq('id', data.server_id).single();
     if (srvErr) throw srvErr;
-    const { data: member } = await sb.from('server_members').select('user_id').eq('server_id', data.server_id).eq('user_id', req.userId).maybeSingle();
     return res.json({ server, code: data.code, alreadyMember: !!member });
   } catch (err) {
     return handleError(res, err);
@@ -591,17 +630,44 @@ router.post('/invitations/:code/join', async (req, res) => {
   try {
     const { code } = z.object({ code: z.string().min(1).max(20) }).parse(req.params);
     const sb = getSupabaseAdmin();
-    const { data: inv, error: invErr } = await sb.from('invitations').select('*').eq('code', String(code).toUpperCase()).single();
-    if (invErr || !inv) throw new Error('Invitación no encontrada.');
-    if (new Date(inv.expires_at) < new Date()) throw new Error('Invitación expirada.');
-    if (inv.max_uses != null && inv.uses_count >= inv.max_uses) throw new Error('Invitación agotada.');
+    const { data, error } = await sb.rpc('redeem_invitation', {
+      p_code: code.toUpperCase(),
+      p_user_id: req.userId,
+    }).single();
+    // Stay closed if the migration has not been installed. Do not retry
+    // using non-atomic writes or grant membership through another route.
+    if (error?.code === 'PGRST202' || error?.code === '42883') {
+      return res.status(503).json({ error: 'Las invitaciones no están disponibles todavía.' });
+    }
+    if (error) throw error;
+    if (data?.outcome === 'not_found') throw new ClientError('Invitación no encontrada.', 404);
+    if (data?.outcome === 'expired') throw new ClientError('Invitación expirada.', 410);
+    if (data?.outcome === 'exhausted') throw new ClientError('Invitación agotada.', 410);
+    if (data?.outcome !== 'ok' || !data.joined_server_id) throw new Error('Respuesta inesperada al aceptar la invitación.');
+    return res.json({ ok: true, serverId: data.joined_server_id });
+  } catch (err) {
+    return handleError(res, err);
+  }
+});
 
-    const { error: memberErr } = await sb.from('server_members').upsert({ server_id: inv.server_id, user_id: req.userId, role: 'member' }, { onConflict: 'server_id,user_id' });
-    if (memberErr) throw memberErr;
 
-    const { error: updateErr } = await sb.from('invitations').update({ uses_count: inv.uses_count + 1 }).eq('id', inv.id);
-    if (updateErr) throw updateErr;
-    return res.json({ ok: true, serverId: inv.server_id });
+router.post('/servers', async (req, res) => {
+  try {
+    const { name } = z.object({ name: z.string().trim().min(2).max(40) }).parse(req.body || {});
+    const sb = getSupabaseAdmin();
+    const { data, error } = await sb.rpc('create_friend_server', {
+      p_owner_id: req.userId,
+      p_name: name,
+    }).single();
+    if (error?.code === 'PGRST202' || error?.code === '42883') {
+      return res.status(503).json({ error: 'Todavía no se pueden crear servidores.' });
+    }
+    if (error) throw error;
+    if (data?.outcome === 'invalid_name') throw new ClientError('El nombre debe tener entre 2 y 40 caracteres.', 400);
+    if (data?.outcome === 'profile_required') throw new ClientError('Completa tu perfil antes de crear un servidor.', 409);
+    if (data?.outcome === 'server_limit') throw new ClientError('Ya has creado el máximo de cinco servidores.', 409);
+    if (data?.outcome !== 'ok' || !data.new_server_id) throw new Error('Respuesta inesperada al crear el servidor.');
+    return res.status(201).json({ serverId: data.new_server_id });
   } catch (err) {
     return handleError(res, err);
   }
@@ -693,6 +759,7 @@ router.patch('/channels/:channelId', async (req, res) => {
 router.get('/servers/:serverId/members', async (req, res) => {
   try {
     const params = z.object({ serverId: idSchema }).parse(req.params);
+    await requireMember(params.serverId, req.userId);
     const sb = getSupabaseAdmin();
     const { data: members, error } = await sb
       .from('server_members')
@@ -764,6 +831,42 @@ router.get('/permissions/check', async (req, res) => {
     return res.json(result);
   } catch (err) {
     return handleError(res, err);
+  }
+});
+
+router.post('/channels/:channelId/voice/moderate', async (req, res) => {
+  try {
+    const params = z.object({ channelId: z.uuid() }).safeParse(req.params);
+    const body = z.object({ userId: z.uuid(), action: z.enum(['mute', 'remove']) }).safeParse(req.body);
+    if (!params.success || !body.success) throw new ClientError('Acción de voz no válida.', 400);
+    const { channelId } = params.data;
+    const { userId: targetId, action } = body.data;
+    if (targetId === req.userId) throw new ClientError('No puedes moderar tu propia conexión.', 400);
+
+    const sb = getSupabaseAdmin();
+    const { data: channel, error } = await sb.from('channels').select('id, server_id')
+      .eq('id', channelId).eq('type', 'voice').eq('is_archived', false).maybeSingle();
+    if (error) throw error;
+    if (!channel) throw new ClientError('Canal de voz no encontrado.', 404);
+    const permission = await canPerform({ serverId: channel.server_id, channelId, userId: req.userId, action: 'moderate_voice' });
+    if (!permission.allowed || !canModerateTarget(permission.role, 'member')) {
+      throw new ClientError('No tienes permiso para moderar este canal.', 403);
+    }
+    const targetRole = await getUserRole(channel.server_id, targetId);
+    if (!canModerateTarget(permission.role, targetRole)) {
+      throw new ClientError('No puedes moderar a alguien con ese rol.', 403);
+    }
+
+    const client = createVoiceModerationClient();
+    if (!client) throw new ClientError('El servicio de voz no está disponible.', 503);
+    const applied = await applyVoiceModeration(client, { room: `${channel.server_id}:${channel.id}`, userId: targetId, action }).catch((failure) => {
+      if (failure?.status === 404 || failure?.code === 'not_found') return false;
+      throw new ClientError('No se pudo completar la acción de voz. Inténtalo de nuevo.', 503);
+    });
+    if (!applied) throw new ClientError('La persona ya no está en este canal.', 404);
+    return res.json({ ok: true });
+  } catch (error) {
+    return handleError(res, error);
   }
 });
 
@@ -853,21 +956,18 @@ router.get('/messages/:channelId', async (req, res) => {
   try {
     const params = z.object({ channelId: idSchema }).parse(req.params);
     await requireMemberByChannel(params.channelId, req.userId);
-    const before = req.query.before;
-    const limit = Math.min(100, parseInt(req.query.limit, 10) || 50);
+    const page = parseMessagePage(req.query);
+    if (!page) throw new ClientError('Cursor o límite de mensajes no válido.');
     const sb = getSupabaseAdmin();
     const parentId = req.query.parentMessageId;
     let q = sb
       .from('messages')
       .select('id, channel_id, author_id, body, created_at, edited_at, message_type, media_data, media_mime, media_name, media_duration_ms, parent_message_id')
-      .eq('channel_id', params.channelId)
-      .order('created_at', { ascending: false })
-      .limit(limit);
+      .eq('channel_id', params.channelId);
     if (parentId) q = q.eq('parent_message_id', parentId);
-    if (before) q = q.lt('created_at', before);
-    const { data: raw, error } = await q;
+    const { data: raw, error } = await applyMessagePage(q, page);
     if (error) throw error;
-    const data = (raw || []).filter(Boolean).filter(m => m && m.id).reverse();
+    const data = (raw || []).slice(0, page.limit).filter(m => m && m.id).reverse();
 
     const authorIds = [...new Set((data || []).map(m => m.author_id))];
     const profilesMap = await buildProfileMap(sb, authorIds);
@@ -907,7 +1007,7 @@ router.get('/messages/:channelId', async (req, res) => {
           'id, channel_id, author_id, body, created_at, edited_at, message_type, media_data, media_mime, media_name, media_duration_ms, parent_message_id',
       },
     );
-    return res.json({ messages: withParents, hasMore: (raw || []).length >= limit });
+    return res.json({ messages: withParents, hasMore: (raw || []).length > page.limit });
   } catch (err) {
     return handleError(res, err);
   }
@@ -927,7 +1027,9 @@ router.post('/messages', async (req, res) => {
       mediaDurationMs: z.number().int().nonnegative().optional(),
     }).parse(req.body);
 
-    await requireMemberByChannel(body.channelId, req.userId);
+    const serverId = await getChannelServer(body.channelId);
+    const permission = await canPerform({ serverId, channelId: body.channelId, userId: req.userId, action: 'send_message' });
+    if (!permission.allowed) throw new ClientError('No tienes permiso para escribir en este canal.', 403);
 
     if (body.parentMessageId) {
       const sbCheck = getSupabaseAdmin();
@@ -946,8 +1048,8 @@ router.post('/messages', async (req, res) => {
     const mediaSource = body.mediaUrl || body.mediaData;
     const hasMedia = Boolean(mediaSource);
     if (!text && !hasMedia) throw new ClientError('Mensaje vacío.');
-    if (body.messageType !== 'text' && !hasMedia) throw new Error('Falta contenido multimedia.');
-    if (body.mediaData && body.mediaData.length > 14_000_000) throw new Error('Media demasiado grande.');
+    if (body.messageType !== 'text' && !hasMedia) throw new ClientError('Falta contenido multimedia.');
+    if (body.mediaData && body.mediaData.length > 14_000_000) throw new ClientError('Media demasiado grande.', 413);
 
     const sb = getSupabaseAdmin();
     const fallbackBody = body.messageType === 'image'
@@ -1048,6 +1150,10 @@ router.post('/messages/:messageId/reactions', async (req, res) => {
     const body = z.object({ emoji: z.string().min(1).max(10) }).parse(req.body || {});
 
     const sb = getSupabaseAdmin();
+    const { data: message, error: messageErr } = await sb.from('messages').select('channel_id').eq('id', messageId).maybeSingle();
+    if (messageErr) throw messageErr;
+    if (!message) throw new ClientError('Mensaje no encontrado.', 404);
+    await requireMemberByChannel(message.channel_id, req.userId);
     const { data: existing, error: existErr } = await sb.from('message_reactions').select('user_id').eq('message_id', messageId).eq('user_id', req.userId).eq('emoji', body.emoji).maybeSingle();
     if (existErr) throw existErr;
     if (existing) {
@@ -1120,18 +1226,15 @@ router.get('/dm/:dmChannelId/messages', async (req, res) => {
     const sb = getSupabaseAdmin();
     const { data: member } = await sb.from('dm_participants').select('user_id').eq('dm_channel_id', dmChannelId).eq('user_id', req.userId).single();
     if (!member) throw new Error('No tienes acceso a este DM.');
-    const before = req.query.before;
-    const limit = Math.min(100, parseInt(req.query.limit, 10) || 50);
-    let q = sb
+    const page = parseMessagePage(req.query);
+    if (!page) throw new ClientError('Cursor o límite de mensajes no válido.');
+    const q = sb
       .from('dm_messages')
       .select('id, dm_channel_id, author_id, body, created_at, edited_at, message_type, media_data, media_mime, media_name, parent_message_id')
-      .eq('dm_channel_id', dmChannelId)
-      .order('created_at', { ascending: false })
-      .limit(limit);
-    if (before) q = q.lt('created_at', before);
-    const { data: raw, error } = await q;
+      .eq('dm_channel_id', dmChannelId);
+    const { data: raw, error } = await applyMessagePage(q, page);
     if (error) throw error;
-    const data = (raw || []).filter(Boolean).reverse();
+    const data = (raw || []).slice(0, page.limit).filter(Boolean).reverse();
     const authorIds = [...new Set((data || []).map(m => m.author_id))];
     const profilesMap = await buildProfileMap(sb, authorIds, MINIMAL_PROFILE_FIELDS);
     const items = enrichItems(data || [], profilesMap);
@@ -1146,7 +1249,7 @@ router.get('/dm/:dmChannelId/messages', async (req, res) => {
           'id, dm_channel_id, author_id, body, created_at, edited_at, message_type, media_data, media_mime, media_name, parent_message_id',
       },
     );
-    return res.json({ messages: withParents, hasMore: (raw || []).length >= limit });
+    return res.json({ messages: withParents, hasMore: (raw || []).length > page.limit });
   } catch (err) {
     return handleError(res, err);
   }

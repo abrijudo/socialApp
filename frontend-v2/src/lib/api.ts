@@ -55,9 +55,12 @@ export async function apiGetJson<T>(
 export async function fetchBootstrap(
   accessToken: string,
   username: string,
+  selection?: { serverId?: string; preferredServerId?: string },
 ): Promise<BootstrapPayload> {
-  const q = encodeURIComponent(username)
-  return apiGetJson<BootstrapPayload>(`/api/bootstrap?username=${q}`, accessToken)
+  const q = new URLSearchParams({ username })
+  if (selection?.serverId) q.set('serverId', selection.serverId)
+  if (selection?.preferredServerId) q.set('preferredServerId', selection.preferredServerId)
+  return apiGetJson<BootstrapPayload>(`/api/bootstrap?${q}`, accessToken)
 }
 
 async function apiFetch<T>(

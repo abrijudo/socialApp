@@ -35,3 +35,19 @@ Para **separar por completo** las voces de LiveKit (reproducción local) de lo q
 - Usar un **driver / cable de audio virtual** (VB-Audio, BlackHole, etc.) y políticas de enrutamiento del SO.
 
 Eso queda fuera del alcance de este repositorio; aquí solo se documenta la necesidad si el producto exige garantías de estudio.
+
+## Actualizaciones en Windows
+
+Los paquetes Windows no tienen un editor firmado configurado, así que las
+actualizaciones automáticas están deshabilitadas: no se comprueba, descarga ni
+instala una versión mediante electron-updater. Las compilaciones locales,
+incluidas las no firmadas, se pueden seguir construyendo e instalando para
+pruebas. Los paquetes de macOS y Linux no cambian de comportamiento.
+
+Antes de reactivar Windows, configura un certificado Authenticode legítimo y
+una identidad de editor estable en electron-builder, activa la firma en el
+empaquetado y mantén la verificación de firma del actualizador. Comprueba en una
+máquina de prueba que un update firmado por ese editor se acepta y que uno sin
+firma o de otro editor se rechaza; solo entonces retira el bloqueo de Windows
+en update-policy.mjs. No uses las compilaciones de desarrollo como feed público.
+Prueba local desde frontend-v2: node --test electron/update-policy.test.mjs

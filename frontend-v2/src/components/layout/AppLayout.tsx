@@ -1,9 +1,12 @@
-import { useCallback, useMemo, type ReactNode } from 'react'
+import { toast } from 'sonner'
+import { fetchBootstrap } from '@/lib/api'
+import { useCallback, useMemo, useRef, type ReactNode } from 'react'
 import { DmSidebar } from '@/components/layout/DmSidebar'
 import { NotificationPermissionBootstrap } from '@/components/layout/NotificationPermissionBootstrap'
 import { MainChatColumn } from '@/components/layout/MainChatColumn'
 import { MembersList } from '@/components/layout/MembersList'
-import { MobileNavProvider, useMobileNav } from '@/components/layout/MobileNavContext'
+import { MobileNavProvider } from '@/components/layout/MobileNavProvider'
+import { useMobileNav } from '@/components/layout/MobileNavContext'
 import { ServerRail } from '@/components/layout/ServerRail'
 import { ServerSidebar } from '@/components/layout/ServerSidebar'
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet'
@@ -155,23 +158,40 @@ export function AppLayout() {
   useChannelMessages(activeTextChannelId)
   useDmMessages(activeDmChannelId)
 
+  const serverSelection = useRef(0)
   const goHome = useCallback(() => {
+    serverSelection.current++
     setActiveServerId(null)
     setActiveTextChannelId(null)
   }, [setActiveServerId, setActiveTextChannelId])
 
-  const selectServer = useCallback(
-    (srvId: string) => {
+  const selectServer = useCallback(async (srvId: string) => {
+    const state = useAppStore.getState()
+    const seq = ++serverSelection.current
+    if (srvId === state.activeServerId) return
+    if (srvId === state.server?.id) {
       setActiveServerId(srvId)
-      const currentChannels = useAppStore.getState().channels
-      const firstText = currentChannels.find(
-        (c) => c.server_id === srvId && c.type === 'text' && !c.is_archived,
-      )
-      setActiveTextChannelId(firstText?.id ?? null)
-    },
-    [setActiveServerId, setActiveTextChannelId],
-  )
-
+      setActiveTextChannelId(state.channels.find((c) => c.type === 'text' && !c.is_archived)?.id ?? null)
+      return
+    }
+    if (state.activeVoiceChannelId) {
+      toast.info('Sal de la llamada antes de cambiar de servidor.')
+      return
+    }
+    if (!state.accessToken) return
+    try {
+      const payload = await fetchBootstrap(state.accessToken, state.username, { serverId: srvId })
+      const current = useAppStore.getState()
+      if (seq !== serverSelection.current || current.userId !== state.userId || current.activeVoiceChannelId ||
+        current.activeDmChannelId !== state.activeDmChannelId || current.activeServerId !== state.activeServerId) return
+      if (payload.server?.id !== srvId) throw new Error('Servidor no disponible')
+      current.applyBootstrap(payload, { preservePersonal: true })
+    } catch {
+      if (seq === serverSelection.current && useAppStore.getState().userId === state.userId) {
+        toast.error('No se pudo abrir ese servidor. Sigues en el servidor anterior.')
+      }
+    }
+  }, [setActiveServerId, setActiveTextChannelId])
   const showMembersButton = Boolean(activeServerId || activeVoiceChannelId)
   const inVoice = Boolean(activeVoiceChannelId && activeVoiceChannel)
   const mainMobilePad = inVoice

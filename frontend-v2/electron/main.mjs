@@ -20,6 +20,7 @@ if (process.platform === 'win32') {
   app.commandLine.appendSwitch('high-dpi-support', '1')
 }
 import { createRequire } from 'node:module'
+import { initializePackagedUpdater } from './update-policy.mjs'
 import { existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -43,8 +44,6 @@ try {
 }
 const require = createRequire(import.meta.url)
 const appLoopback = require('./appLoopback.cjs')
-/** Solo empaquetado: actualizaciones desde GitHub (electron-builder `publish`). */
-const { autoUpdater } = require('electron-updater')
 
 /**
  * URL del servidor Vite en desarrollo (p. ej. wait-on + cross-env).
@@ -83,6 +82,7 @@ function sendUpdaterToRenderer(channel, ...args) {
 function setupAutoUpdater() {
   if (autoUpdaterSetupDone) return
   autoUpdaterSetupDone = true
+  const { autoUpdater } = require('electron-updater')
 
   autoUpdater.autoDownload = false
   autoUpdater.autoInstallOnAppQuit = true
@@ -513,7 +513,7 @@ app.whenReady().then(() => {
 
   if (app.isPackaged && mainWindow) {
     mainWindow.webContents.once('did-finish-load', () => {
-      setupAutoUpdater()
+      initializePackagedUpdater({ isPackaged: app.isPackaged, platform: process.platform, setup: setupAutoUpdater })
     })
   }
 

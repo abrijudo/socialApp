@@ -20,28 +20,39 @@ function getToken(req) {
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith('Bearer ')) return authHeader.slice(7);
   const body = req.body && typeof req.body === 'object' ? req.body : {};
-  return body.token || null;
+  return req.method === 'POST' && req.path === '/presence/offline' && typeof body.token === 'string'
+    ? body.token
+    : null;
 }
 
 /** Middleware que verifica el JWT de Supabase y establece req.userId */
-async function requireAuth(req, res, next) {
-  const token = getToken(req);
-  if (!token) {
-    return res.status(401).json({ error: 'No autorizado. Inicia sesión.' });
-  }
-  try {
-    const sb = getSupabaseAuth();
-    const { data: { user }, error } = await sb.auth.getUser(token);
+function createRequireAuth(getClient = getSupabaseAuth) {
+  return async function requireAuth(req, res, next) {
+    const token = getToken(req);
+    if (!token) {
+      return res.status(401).json({ error: 'No autorizado. Inicia sesión.' });
+    }
+    let result;
+    try {
+      result = await getClient().auth.getUser(token);
+    } catch {
+      return res.status(503).json({ error: 'No se pudo contactar con el servicio de acceso. Inténtalo de nuevo.' });
+    }
+    const error = result.error;
+    if (error && ![400, 401, 403, 422].includes(error.status)) {
+      return res.status(503).json({ error: 'El servicio de acceso no está disponible. Inténtalo de nuevo.' });
+    }
+    const user = result.data?.user;
     if (error || !user) {
       return res.status(401).json({ error: 'Sesión inválida o expirada.' });
     }
     req.userId = user.id;
     req.userEmail = user.email;
-    next();
-  } catch (err) {
-    return res.status(401).json({ error: 'Error al verificar sesión.' });
-  }
+    return next();
+  };
 }
+
+const requireAuth = createRequireAuth();
 
 /** Middleware opcional: si hay token, establece req.userId; si no, continúa sin él */
 async function optionalAuth(req, res, next) {
@@ -58,4 +69,4 @@ async function optionalAuth(req, res, next) {
   next();
 }
 
-module.exports = { requireAuth, optionalAuth };
+module.exports = { requireAuth, optionalAuth, createRequireAuth };

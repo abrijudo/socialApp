@@ -10,26 +10,27 @@ async function syncRoomAudioDevices(
 ): Promise<void> {
   if (room.state !== ConnectionState.Connected) return
 
-  try {
-    if (micPreferred?.trim()) {
-      await room.switchActiveDevice('audioinput', micPreferred.trim(), true)
-    } else {
-      const inputs = await Room.getLocalDevices('audioinput', false)
-      const def = inputs[0]?.deviceId
-      if (def) await room.switchActiveDevice('audioinput', def, false)
+  const apply = async (kind: 'audioinput' | 'audiooutput', preferred: string | null) => {
+    const explicit = preferred?.trim()
+    if (explicit) {
+      try {
+        if (await room.switchActiveDevice(kind, explicit, true)) return
+      } catch {
+        // El dispositivo guardado puede haberse desconectado.
+      }
     }
+    const devices = await Room.getLocalDevices(kind, false)
+    const fallback = devices.find((device) => device.deviceId === 'default') ?? devices[0]
+    if (fallback?.deviceId) await room.switchActiveDevice(kind, fallback.deviceId, false)
+  }
 
-    const outputs = await Room.getLocalDevices('audiooutput', false)
-    if (outputs.length === 0) return
-
-    if (speakerPreferred?.trim()) {
-      await room.switchActiveDevice('audiooutput', speakerPreferred.trim(), true)
-    } else {
-      const defOut = outputs[0]?.deviceId
-      if (defOut) await room.switchActiveDevice('audiooutput', defOut, false)
+  for (const [kind, preferred] of [['audioinput', micPreferred], ['audiooutput', speakerPreferred]] as const) {
+    if (room.state !== ConnectionState.Connected) return
+    try {
+      await apply(kind, preferred)
+    } catch (error) {
+      console.warn('[VoiceRoomAudioDeviceSync] No se pudo aplicar dispositivo:', kind, error)
     }
-  } catch (e) {
-    console.warn('[VoiceRoomAudioDeviceSync] No se pudo aplicar dispositivo de audio:', e)
   }
 }
 
@@ -40,15 +41,18 @@ export function VoiceRoomAudioDeviceSync() {
   const room = useRoomContext()
   const micPref = useAppStore((s) => s.preferredVoiceMicDeviceId)
   const speakerPref = useAppStore((s) => s.preferredVoiceSpeakerDeviceId)
-  const inFlight = useRef(false)
+  const pending = useRef(Promise.resolve())
 
   useEffect(() => {
     if (!room) return
+    let active = true
+    let queued = false
     const run = (): void => {
-      if (inFlight.current) return
-      inFlight.current = true
-      void syncRoomAudioDevices(room, micPref, speakerPref).finally(() => {
-        inFlight.current = false
+      if (queued) return
+      queued = true
+      pending.current = pending.current.then(async () => {
+        queued = false
+        if (active) await syncRoomAudioDevices(room, micPref, speakerPref)
       })
     }
 
@@ -65,6 +69,7 @@ export function VoiceRoomAudioDeviceSync() {
     room.on(RoomEvent.Reconnected, onReconnected)
 
     return () => {
+      active = false
       room.off(RoomEvent.ConnectionStateChanged, onState)
       room.off(RoomEvent.Reconnected, onReconnected)
     }

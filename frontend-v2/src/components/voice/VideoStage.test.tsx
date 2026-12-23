@@ -23,12 +23,39 @@ const useTracksMock = vi.fn()
 
 vi.mock('@livekit/components-react', () => ({
   useTracks: (...args: unknown[]) => useTracksMock(...args),
+  AudioTrack: ({ trackRef }: { trackRef: { publication: { trackSid: string } } }) => (
+    <audio data-testid={`audio-${trackRef.publication.trackSid}`} />
+  ),
   ParticipantTile: ({ trackRef }: { trackRef: { id: string } }) => (
     <div data-testid={`participant-tile-${trackRef.id}`} />
   ),
 }))
 
 describe('VideoStage', () => {
+  it('solo reproduce audio de pantalla al ver la transmisión y lo desmonta al ocultarla', () => {
+    const participant = { identity: 'streamer' }
+    useTracksMock.mockReturnValue([
+      {
+        id: 'screen-audible',
+        source: Track.Source.ScreenShare,
+        publication: { trackSid: 'screen', track: {}, isMuted: false },
+        participant,
+      },
+      {
+        id: 'screen-audio',
+        source: Track.Source.ScreenShareAudio,
+        publication: { trackSid: 'screen-audio', track: {}, isMuted: false },
+        participant,
+      },
+    ])
+    render(<VideoStage />)
+    expect(screen.queryByTestId('audio-screen-audio')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /ver transmisión/i }))
+    expect(screen.getByTestId('audio-screen-audio')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /dejar de ver/i }))
+    expect(screen.queryByTestId('audio-screen-audio')).not.toBeInTheDocument()
+  })
+
   it('renderiza una tarjeta por cada track simultáneo', () => {
     const audioTrackPubMap = new Map([
       [
@@ -112,5 +139,39 @@ describe('VideoStage', () => {
     fireEvent.change(slider, { target: { value: '0' } })
 
     expect(setVolumeScreen).toHaveBeenCalledWith(0)
+  })
+
+  it('does not change microphone volume when a screen has no audio', () => {
+    const setMicVolume = vi.fn()
+    const setScreenVolume = vi.fn()
+    const audioTrackPublications = new Map([
+      ['mic', { source: Track.Source.Microphone, audioTrack: { setVolume: setMicVolume } }],
+    ])
+    const video = {
+      id: 'silent-screen',
+      source: Track.Source.ScreenShare,
+      publication: { track: {}, isMuted: false, trackSid: 'silent-screen-sid' },
+      participant: { identity: 'streamer', audioTrackPublications },
+    }
+
+    useTracksMock.mockReturnValue([video])
+    const { rerender } = render(<VideoStage />)
+    const watch = screen.getByRole('button', { name: /streamer/i })
+    fireEvent.click(watch)
+    fireEvent.change(screen.getByRole('slider'), { target: { value: '35' } })
+    expect(setMicVolume).not.toHaveBeenCalled()
+
+    audioTrackPublications.set('screen', {
+      source: Track.Source.ScreenShareAudio,
+      audioTrack: { setVolume: setScreenVolume },
+    })
+    useTracksMock.mockReturnValue([video, {
+      source: Track.Source.ScreenShareAudio,
+      publication: { trackSid: 'late-screen-audio', track: {}, isMuted: false },
+      participant: video.participant,
+    }])
+    rerender(<VideoStage />)
+    expect(setScreenVolume).toHaveBeenLastCalledWith(0.35)
+    expect(setMicVolume).not.toHaveBeenCalled()
   })
 })

@@ -2,7 +2,6 @@ import { useEffect } from 'react'
 import { useRoomContext } from '@livekit/components-react'
 import { RoomEvent, Track } from 'livekit-client'
 import type { LocalTrackPublication } from 'livekit-client'
-import type { RemoteParticipant } from 'livekit-client'
 import type { RemoteTrackPublication } from 'livekit-client'
 import {
   playVoiceParticipantJoined,
@@ -24,21 +23,21 @@ export function useVoiceChannelSoundEffects() {
   const room = useRoomContext()
 
   useEffect(() => {
-    const onParticipantJoined = (_participant: RemoteParticipant) => {
+    const onParticipantJoined = () => {
       playVoiceParticipantJoined()
     }
 
-    const onParticipantLeft = (_participant: RemoteParticipant) => {
+    const onParticipantLeft = () => {
       playVoiceParticipantLeft()
     }
 
-    const onRemoteTrackPublished = (publication: RemoteTrackPublication, _participant: RemoteParticipant) => {
+    const onRemoteTrackPublished = (publication: RemoteTrackPublication) => {
       if (isScreenShareVideoPub(publication)) {
         playVoiceScreenShareStarted()
       }
     }
 
-    const onRemoteTrackUnpublished = (publication: RemoteTrackPublication, _participant: RemoteParticipant) => {
+    const onRemoteTrackUnpublished = (publication: RemoteTrackPublication) => {
       if (isScreenShareVideoPub(publication)) {
         playVoiceScreenShareStopped()
       }
