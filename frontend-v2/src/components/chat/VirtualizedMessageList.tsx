@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { Loader2 } from 'lucide-react'
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso'
 import { MessageItem } from '@/components/chat/MessageItem'
+import { UnreadSeparator } from '@/components/chat/UnreadSeparator'
 import {
-  UnreadSeparator,
   buildMessageListRows,
   findUnreadSeparatorIndex,
   type MessageListRow,
-} from '@/components/chat/UnreadSeparator'
+} from '@/components/chat/unreadRows'
 import { LUX_ICON_STROKE, luxIconMessage } from '@/lib/luxIcon'
 import { cn } from '@/lib/utils'
 import type { ChannelMessage } from '@/types/models'

@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react'
 import { Hash, MicOff, Plus, UserPlus, Video, Volume2 } from 'lucide-react'
 import { UserAccountFooter } from '@/components/layout/UserAccountFooter'
 import { VoiceSidebarDock } from '@/components/voice/VoiceSidebarDock'
+import { VoiceModerationMenu } from '@/components/voice/VoiceModerationMenu'
+import { canModerateVoice } from '@/components/voice/voiceModerationPolicy'
 import { CreateChannelModal } from '@/components/modals/CreateChannelModal'
 import { InviteModal } from '@/components/modals/InviteModal'
 import { Button } from '@/components/ui/button'
@@ -42,6 +44,7 @@ export function ServerSidebar() {
   const [isCreateChannelOpen, setIsCreateChannelOpen] = useState(false)
   const [channelTypeToCreate, setChannelTypeToCreate] = useState<'text' | 'voice'>('text')
   const [isInviteOpen, setIsInviteOpen] = useState(false)
+  const roleByUserId = useMemo(() => new Map(members.map((member) => [member.user_id, member.role])), [members])
 
   const serverId = server?.id ?? ''
   const canCreateChannel = role === 'owner'
@@ -141,13 +144,15 @@ export function ServerSidebar() {
                     <li key={ch.id}>
                       <button
                         type="button"
+                        aria-current={active ? 'page' : undefined}
+                        aria-label={showUnread ? `${ch.name}, ${count > 0 ? `${count} sin leer` : 'mensajes nuevos'}` : undefined}
                         onClick={() => {
                           setActiveTextChannelId(ch.id)
                           closeNavSheet()
                         }}
                         className={cn(
-                          'group/channel flex w-full items-center gap-3 rounded-[0.5rem] border border-transparent px-2.5 py-2 text-left text-[0.75rem] font-medium sm:text-[0.78rem]',
-                          'lux-transition [transition-property:color,background-color,border-color,box-shadow,transform] hover:border-border/50 hover:bg-background/30 hover:shadow-[inset_0_1px_0_0_oklch(1_0_0/0.04)] active:scale-[0.99]',
+                          'group/channel flex w-full items-center gap-3 pointer-coarse:min-h-11 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring rounded-[0.5rem] border border-transparent px-2.5 py-2 text-left text-[0.75rem] font-medium sm:text-[0.78rem]',
+                          'lux-transition motion-reduce:transition-none [transition-property:color,background-color,border-color,box-shadow,transform] hover:border-border/50 hover:bg-background/30 hover:shadow-[inset_0_1px_0_0_oklch(1_0_0/0.04)] motion-safe:active:scale-[0.99]',
                           active
                             ? 'border-primary/30 bg-primary/12 text-foreground font-semibold shadow-[inset_0_0_0_1px_oklch(0.62_0.12_280/0.2),inset_0_1px_0_0_oklch(1_0_0/0.08)]'
                             : showUnread
@@ -233,13 +238,14 @@ export function ServerSidebar() {
                     <li key={ch.id}>
                       <button
                         type="button"
+                        aria-current={voiceActive ? 'true' : undefined}
                         onClick={() => {
                           setActiveVoiceChannelId(ch.id)
                           closeNavSheet()
                         }}
                         className={cn(
-                          'group/channel flex w-full items-center gap-3 rounded-[0.5rem] border border-transparent px-2.5 py-2 text-left text-[0.75rem] font-medium sm:text-[0.78rem]',
-                          'lux-transition [transition-property:color,background-color,border-color,box-shadow,transform] hover:border-border/50 hover:bg-background/30 hover:shadow-[inset_0_1px_0_0_oklch(1_0_0/0.04)] active:scale-[0.99]',
+                          'group/channel flex w-full items-center gap-3 pointer-coarse:min-h-11 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring rounded-[0.5rem] border border-transparent px-2.5 py-2 text-left text-[0.75rem] font-medium sm:text-[0.78rem]',
+                          'lux-transition motion-reduce:transition-none [transition-property:color,background-color,border-color,box-shadow,transform] hover:border-border/50 hover:bg-background/30 hover:shadow-[inset_0_1px_0_0_oklch(1_0_0/0.04)] motion-safe:active:scale-[0.99]',
                           voiceActive
                             ? 'border-primary/25 bg-primary/10 text-foreground font-semibold shadow-[inset_0_0_0_1px_oklch(0.62_0.12_280/0.18),inset_0_1px_0_0_oklch(1_0_0/0.08)]'
                             : 'text-muted-foreground hover:text-foreground/95',
@@ -268,8 +274,8 @@ export function ServerSidebar() {
                             <li key={u.userId}>
                               <div
                                 className={cn(
-                                  'text-muted-foreground flex items-center gap-3 rounded-md px-2 py-1.5 text-[0.75rem] font-medium sm:text-[0.78rem]',
-                                  'lux-transition [transition-property:color,background-color,transform] hover:bg-background/25 hover:text-foreground/95',
+                                  'text-muted-foreground flex items-center gap-1.5 rounded-md px-2 py-1.5 text-[0.75rem] font-medium sm:text-[0.78rem]',
+                                  'lux-transition motion-reduce:transition-none [transition-property:color,background-color,transform] hover:bg-background/25 hover:text-foreground/95',
                                 )}
                               >
                                 <div className="bg-primary/20 lux-avatar flex size-8 shrink-0 items-center justify-center">
@@ -314,6 +320,9 @@ export function ServerSidebar() {
                                     strokeWidth={LUX_ICON_STROKE}
                                     aria-label="Usuario muteado"
                                   />
+                                ) : null}
+                                {!isSelf && canModerateVoice(role, roleByUserId.get(u.userId)) ? (
+                                  <VoiceModerationMenu channelId={ch.id} userId={u.userId} name={displayName} muted={Boolean(u.isMuted)} />
                                 ) : null}
                                 {isSelf ? (
                                   <span className="text-primary/90 shrink-0 text-[10px] font-semibold uppercase">

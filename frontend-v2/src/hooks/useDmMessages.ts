@@ -185,7 +185,9 @@ export function useGlobalDmMessagesRealtime() {
               const authorId = String(row.author_id)
               const profile = profileForDmAuthor(dmChId, authorId)
               const msg = rowToMessage(row, profile, dmChId)
-              const { reactions: _r, replyCount: _c, ...patch } = msg
+              const patch = { ...msg }
+              delete patch.reactions
+              delete patch.replyCount
               useAppStore.getState().updateDmMessage(String(row.id), patch)
             },
           )

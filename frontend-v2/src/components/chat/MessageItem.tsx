@@ -13,6 +13,8 @@ import { LinkPreview } from '@/components/chat/LinkPreview'
 import { RichTextRenderer } from '@/components/chat/RichTextRenderer'
 
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '🔥', '👀', '🎉', '✅', '😮']
+/** Lo que el selector sobresale por encima del mensaje (`-top-10`), con un pequeño margen. */
+const EMOJI_PICKER_CLEARANCE_PX = 44
 
 function authorInitials(msg: ChannelMessage): string {
   const p = msg.profiles
@@ -220,6 +222,7 @@ export const MessageItem = memo(function MessageItem({ msg, isDm, onAuthorClick,
   const isPending = isOptimisticMessageId(msg.id) || msg.localStatus === 'sending'
   const isFailed = msg.localStatus === 'failed'
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false)
+  const [emojiPickerBelow, setEmojiPickerBelow] = useState(false)
   const [editing, setEditing] = useState(false)
   const [editText, setEditText] = useState('')
   const [editSaving, setEditSaving] = useState(false)
@@ -275,6 +278,14 @@ export const MessageItem = memo(function MessageItem({ msg, isDm, onAuthorClick,
   const supportsReactions = !isDm
 
   const keepActionBarVisible = emojiPickerOpen || confirmDelete
+
+  function toggleEmojiPicker(trigger: HTMLElement) {
+    // La lista recorta lo que sobresale: sin hueco encima del mensaje, se abre hacia abajo.
+    const top = trigger.closest('article')?.getBoundingClientRect().top ?? 0
+    const listTop = trigger.closest('[role="log"]')?.getBoundingClientRect().top ?? 0
+    setEmojiPickerBelow(top - listTop < EMOJI_PICKER_CLEARANCE_PX)
+    setEmojiPickerOpen((p) => !p)
+  }
 
   async function handleReaction(emoji: string) {
     if (!accessToken || !supportsReactions || isPending) return
@@ -611,7 +622,7 @@ export const MessageItem = memo(function MessageItem({ msg, isDm, onAuthorClick,
                 ))}
                 <button
                   type="button"
-                  onClick={() => setEmojiPickerOpen((p) => !p)}
+                  onClick={(e) => toggleEmojiPicker(e.currentTarget)}
                   className="inline-flex items-center rounded-full border border-border/80 bg-muted/40 px-1.5 py-0.5 text-[0.7rem] text-muted-foreground transition-[background-color,border-color,transform] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] hover:border-border hover:bg-muted/60 hover:text-foreground/90"
                   title="Reaccionar"
                 >
@@ -629,7 +640,7 @@ export const MessageItem = memo(function MessageItem({ msg, isDm, onAuthorClick,
             'border-border/80 bg-card/85 absolute -top-2.5 z-10 flex items-center gap-0.5 rounded-md border px-1 py-0.5',
             'shadow-[inset_0_1px_0_0_color-mix(in_oklch,var(--foreground)_6%,transparent),0_2px_12px_rgba(0,0,0,0.2)]',
             'translate-y-0.5 opacity-0 pointer-events-none backdrop-blur-sm transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.32,0.72,0,1)]',
-            'group-hover/msg:translate-y-0 group-hover/msg:opacity-100 group-hover/msg:pointer-events-auto',
+            'group-hover/msg:translate-y-0 group-hover/msg:opacity-100 group-hover/msg:pointer-events-auto group-focus-within/msg:translate-y-0 group-focus-within/msg:opacity-100 group-focus-within/msg:pointer-events-auto pointer-coarse:relative pointer-coarse:inset-auto pointer-coarse:mt-1 pointer-coarse:w-fit pointer-coarse:translate-y-0 pointer-coarse:opacity-100 pointer-coarse:pointer-events-auto motion-reduce:transition-none',
             keepActionBarVisible && 'translate-y-0 opacity-100 pointer-events-auto',
             isDm && isOwn ? 'left-2 right-auto' : 'right-2',
           )}
@@ -637,7 +648,7 @@ export const MessageItem = memo(function MessageItem({ msg, isDm, onAuthorClick,
           {supportsReactions && !isFailed ? (
             <button
               type="button"
-              onClick={() => setEmojiPickerOpen((p) => !p)}
+              onClick={(e) => toggleEmojiPicker(e.currentTarget)}
               className="inline-flex size-7 items-center justify-center rounded-[0.3rem] text-muted-foreground transition-[background-color,color,transform,opacity] duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] hover:bg-muted/45 hover:text-foreground active:scale-[0.95]"
               title="Reaccionar"
             >
@@ -685,10 +696,13 @@ export const MessageItem = memo(function MessageItem({ msg, isDm, onAuthorClick,
       {emojiPickerOpen && supportsReactions ? (
         <div
           className={cn(
-            'absolute -top-10 z-20 flex items-center gap-0.5 rounded-[0.5rem] border border-border/90 bg-card px-1.5 py-1',
+            'absolute z-20 flex items-center gap-0.5 rounded-[0.5rem] border border-border/90 bg-card px-1.5 py-1',
             'shadow-[inset_0_1px_0_0_oklch(1_0_0/0.06),0_8px_24px_oklch(0_0_0/0.35)]',
+            emojiPickerBelow ? 'top-5' : '-top-10',
             isDm && isOwn ? 'left-2' : 'right-2',
           )}
+          role="group"
+          aria-label="Elegir reacción"
         >
           {QUICK_EMOJIS.map((emoji) => (
             <button

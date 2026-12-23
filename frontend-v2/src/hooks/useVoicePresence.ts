@@ -1,333 +1,197 @@
-import { useCallback, useEffect, useRef } from 'react'
-import type { RealtimeChannel } from '@supabase/supabase-js'
-import { apiGetJson } from '@/lib/api'
-import { getAuthenticatedSupabase, getSupabaseBrowserClient } from '@/lib/supabase'
+import { useLayoutEffect, useRef } from 'react'
+import { resolveApiUrl } from '@/lib/api'
 import { useAppStore } from '@/store/useAppStore'
-import type {
-  VoiceOccupantsByChannel,
-  VoiceParticipantsSnapshot,
-  VoicePresenceRow,
-} from '@/types/models'
-import {
-  filterLocalFromSnapshot,
-  mergeOccupants,
-  normalizeSnapshot,
-  presenceRowsToByChannel,
-} from '@/hooks/voicePresenceUtils'
+import type { VoiceOccupantsByChannel, VoiceParticipantsSnapshot } from '@/types/models'
+import { normalizeSnapshot } from '@/hooks/voicePresenceUtils'
 export type { VoiceChannelOccupant, VoiceOccupantsByChannel } from '@/types/models'
 
-const VOICE_PRESENCE_TOPIC = 'global_voice_presence'
+const POLL_INTERVAL_MS = 8_000
+const MAX_STALE_MS = 24_000
+const REQUEST_TIMEOUT_MS = 6_000
 
-function pushVoicePresence(
-  channel: { presenceState: () => unknown },
-): VoiceOccupantsByChannel {
-  const raw = channel.presenceState() as Record<string, VoicePresenceRow[]>
-  return presenceRowsToByChannel(raw)
+type SnapshotRow = NonNullable<VoiceParticipantsSnapshot['byChannel']>[string][number] & {
+  micMuted?: boolean
 }
+type PresencePayload = {
+  byChannel: Record<string, SnapshotRow[]>
+  unavailableChannelIds?: string[]
+}
+type CachedChannel = { occupants: VoiceOccupantsByChannel[string]; lastSeenAt: number }
 
 /**
- * Presencia global en canales de voz (Supabase Realtime Presence).
- *
- * - Con `subscribe: true` (solo en `AppLayout`): abre el canal, hace `track` con
- *   `{ voiceChannelId, username, user_id }` y actualiza el store.
- * - Sin `subscribe`: solo lee `voiceChannelOccupants` del store (p. ej. `ServerSidebar`).
+ * La presencia remota solo procede del API autenticado; el estado local permite
+ * responder al instante a la selección de canal y los controles propios.
  */
 export function useVoicePresence(options?: { subscribe?: boolean }) {
   const subscribe = options?.subscribe === true
   const userId = useAppStore((s) => s.userId)
   const accessToken = useAppStore((s) => s.accessToken)
   const activeServerId = useAppStore((s) => s.activeServerId)
+  const channels = useAppStore((s) => s.channels)
   const usernameFromProfile = useAppStore((s) => s.profile?.username)
   const usernameFallback = useAppStore((s) => s.username)
   const activeVoiceChannelId = useAppStore((s) => s.activeVoiceChannelId)
   const localVoiceMuted = useAppStore((s) => s.localVoiceMuted)
   const localCameraEnabled = useAppStore((s) => s.localCameraEnabled)
   const localScreenShareEnabled = useAppStore((s) => s.localScreenShareEnabled)
-  const setVoiceChannelOccupants = useAppStore((s) => s.setVoiceChannelOccupants)
   const occupants = useAppStore((s) => s.voiceChannelOccupants)
+  const publishRef = useRef<() => void>(() => {})
+  const refreshRef = useRef<() => void>(() => {})
 
-  const channelRef = useRef<RealtimeChannel | null>(null)
-  const subscribedRef = useRef(false)
-  const presenceRef = useRef<VoiceOccupantsByChannel>({})
-  const snapshotRef = useRef<VoiceOccupantsByChannel>({})
-  const localSelfRef = useRef<VoiceOccupantsByChannel>({})
+  useLayoutEffect(() => {
+    if (!subscribe) return
+    const setOccupants = useAppStore.getState().setVoiceChannelOccupants
+    setOccupants({})
+    if (!userId || !accessToken || !activeServerId) return
 
-  function flushMerged() {
-    // "Verdad local" para el usuario actual: la posición del usuario LOCAL la
-    // manda `activeVoiceChannelId` + `localSelfRef`. Si ya no está en un
-    // canal (colgó) o se cambió a otro, filtramos su entrada residual tanto
-    // del snapshot del backend (que tarda hasta un poll en actualizarse)
-    // como de la presencia de Supabase (que tarda el round-trip de `track`).
-    // Sin esto, el nombre propio se queda pegado en el canal anterior hasta
-    // que alguna de las dos fuentes le alcance.
-    const state = useAppStore.getState()
-    const cleanSnapshot = filterLocalFromSnapshot(
-      snapshotRef.current,
-      state.userId,
-      state.activeVoiceChannelId,
-    )
-    const cleanPresence = filterLocalFromSnapshot(
-      presenceRef.current,
-      state.userId,
-      state.activeVoiceChannelId,
-    )
-    const remoteMerged = mergeOccupants(cleanPresence, cleanSnapshot)
-    // Garantiza feedback inmediato del usuario local al entrar a voz.
-    setVoiceChannelOccupants(mergeOccupants(localSelfRef.current, remoteMerged))
-  }
-
-  useEffect(() => {
-    subscribedRef.current = false
-    channelRef.current = null
-
-    if (!subscribe) {
-      return
+    let stopped = false
+    let forbidden = false
+    let pending: AbortController | null = null
+    let pollTimer: ReturnType<typeof setTimeout> | null = null
+    let expireTimer: ReturnType<typeof setTimeout> | null = null
+    const cached = new Map<string, CachedChannel>()
+    const isCurrent = () => {
+      const current = useAppStore.getState()
+      return !stopped && current.userId === userId && current.accessToken === accessToken
+        && current.activeServerId === activeServerId
     }
 
-    if (!userId || !accessToken) {
-      presenceRef.current = {}
-      snapshotRef.current = {}
-      localSelfRef.current = {}
-      setVoiceChannelOccupants({})
-      return
-    }
-    let cancelled = false
-    let localChannel: RealtimeChannel | null = null
-
-    void (async () => {
-      try {
-        const supabase = await getAuthenticatedSupabase(accessToken)
-        if (cancelled) return
-
-        const channel = supabase.channel(VOICE_PRESENCE_TOPIC, {
-          config: {
-            presence: {
-              key: userId,
-            },
-          },
-        })
-        localChannel = channel
-        channelRef.current = channel
-
-        const flushPresence = () => {
-          presenceRef.current = pushVoicePresence(channel)
-          flushMerged()
+    const publish = () => {
+      if (!isCurrent()) return
+      if (expireTimer != null) clearTimeout(expireTimer)
+      expireTimer = null
+      if (forbidden) {
+        setOccupants({})
+        return
+      }
+      const state = useAppStore.getState()
+      const currentChannels = new Set(state.channels.filter((c) =>
+        c.server_id === activeServerId && c.type === 'voice' && !c.is_archived,
+      ).map((c) => c.id))
+      const visible: VoiceOccupantsByChannel = {}
+      const now = Date.now()
+      let nextExpiry = Infinity
+      for (const [channelId, entry] of cached) {
+        const expiresAt = entry.lastSeenAt + MAX_STALE_MS
+        if (expiresAt <= now) {
+          cached.delete(channelId)
+          continue
         }
-
-        channel
-          .on('presence', { event: 'sync' }, flushPresence)
-          .on('presence', { event: 'join' }, flushPresence)
-          .on('presence', { event: 'leave' }, flushPresence)
-
-        channel.subscribe(async (status) => {
-          if (status === 'SUBSCRIBED') {
-            subscribedRef.current = true
-            const s = useAppStore.getState()
-            const un =
-              (typeof s.profile?.username === 'string' && s.profile.username.trim()) ||
-              (typeof s.username === 'string' && s.username.trim()) ||
-              ''
-            await channel.track({
-              user_id: s.userId,
-              username: un,
-              voiceChannelId: s.activeVoiceChannelId,
-              muted: s.localVoiceMuted === true,
-              cameraEnabled: s.localCameraEnabled === true,
-              screenShareEnabled: s.localScreenShareEnabled === true,
-            })
-            flushPresence()
-          }
-        })
-      } catch (e) {
-        console.warn('Realtime presence voz:', e)
+        nextExpiry = Math.min(nextExpiry, expiresAt)
+        if (!currentChannels.has(channelId)) continue
+        const remote = entry.occupants.filter((p) => p.userId !== userId)
+        if (remote.length) visible[channelId] = remote
       }
-    })()
 
-    const cleanupChannel = () => {
-      if (localChannel) {
-        void localChannel.untrack()
-        const supabase = getSupabaseBrowserClient()
-        void supabase.removeChannel(localChannel)
-      }
-    }
-
-    const onBeforeUnload = () => cleanupChannel()
-    window.addEventListener('beforeunload', onBeforeUnload)
-    window.addEventListener('pagehide', onBeforeUnload)
-
-    return () => {
-      cancelled = true
-      subscribedRef.current = false
-      channelRef.current = null
-      presenceRef.current = {}
-      snapshotRef.current = {}
-      localSelfRef.current = {}
-      window.removeEventListener('beforeunload', onBeforeUnload)
-      window.removeEventListener('pagehide', onBeforeUnload)
-      cleanupChannel()
-      setVoiceChannelOccupants({})
-    }
-  }, [subscribe, userId, accessToken, setVoiceChannelOccupants])
-
-  const doTrack = useCallback(() => {
-    const ch = channelRef.current
-    if (!ch || !subscribedRef.current) return
-    const s = useAppStore.getState()
-    if (!s.userId) return
-    const un =
-      (typeof s.profile?.username === 'string' && s.profile.username.trim()) ||
-      (typeof s.username === 'string' && s.username.trim()) ||
-      ''
-    void ch.track({
-      user_id: s.userId,
-      username: un,
-      voiceChannelId: s.activeVoiceChannelId,
-      muted: s.localVoiceMuted === true,
-      cameraEnabled: s.localCameraEnabled === true,
-      screenShareEnabled: s.localScreenShareEnabled === true,
-    }).then(() => {
-      presenceRef.current = pushVoicePresence(ch)
-      flushMerged()
-    }).catch(() => {})
-  }, [])
-
-  // Track inmediato para cambios estables del usuario (canal, mute, cámara, screen share)
-  useEffect(() => {
-    if (!subscribe) return
-    doTrack()
-  }, [
-    subscribe,
-    userId,
-    usernameFromProfile,
-    usernameFallback,
-    activeVoiceChannelId,
-    localVoiceMuted,
-    localCameraEnabled,
-    localScreenShareEnabled,
-    doTrack,
-  ])
-
-  // Speaking se propaga por LiveKit WebRTC (useLiveKitSpeakers), no por Presence.
-
-  useEffect(() => {
-    if (!subscribe) return
-    if (!userId) {
-      localSelfRef.current = {}
-      flushMerged()
-      return
-    }
-    const username =
-      (typeof usernameFromProfile === 'string' && usernameFromProfile.trim()) ||
-      (typeof usernameFallback === 'string' && usernameFallback.trim()) ||
-      userId.slice(0, 8)
-
-    if (activeVoiceChannelId) {
-      localSelfRef.current = {
-        [activeVoiceChannelId]: [
+      const channelId = state.activeVoiceChannelId
+      if (channelId && currentChannels.has(channelId)) {
+        const username = state.profile?.username?.trim() || state.username?.trim() || userId.slice(0, 8)
+        visible[channelId] = [
           {
             userId,
             username,
-            isMuted: localVoiceMuted,
-            isCameraOn: localCameraEnabled,
-            isScreenSharing: localScreenShareEnabled,
+            isMuted: state.localVoiceMuted,
+            isCameraOn: state.localCameraEnabled,
+            isScreenSharing: state.localScreenShareEnabled,
             isSpeaking: false,
           },
-        ],
+          ...(visible[channelId] || []),
+        ]
       }
-    } else {
-      localSelfRef.current = {}
-    }
-    flushMerged()
-  }, [
-    subscribe,
-    userId,
-    usernameFromProfile,
-    usernameFallback,
-    activeVoiceChannelId,
-    localVoiceMuted,
-    localCameraEnabled,
-    localScreenShareEnabled,
-    setVoiceChannelOccupants,
-  ])
-
-  /**
-   * Snapshot auxiliar del servidor para reforzar la presencia de voz. Aunque
-   * `Supabase Realtime Presence` es el canal principal, tiraba un polling
-   * cada 7 s siempre que había servidor activo — incluso con la pestaña en
-   * background. Ahora:
-   *  - El intervalo es de 20 s cuando hay servidor activo.
-   *  - Se pausa por completo si `document.hidden` está activo (tab oculta).
-   *  - Al volver la pestaña al frente, se dispara un refresco inmediato.
-   */
-  useEffect(() => {
-    if (!subscribe) return
-
-    let cancelled = false
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const POLL_INTERVAL_MS = 20_000
-
-    const clear = () => {
-      if (timer) clearTimeout(timer)
-      timer = null
+      setOccupants(visible)
+      if (Number.isFinite(nextExpiry)) expireTimer = setTimeout(publish, nextExpiry - now)
     }
 
-    const loop = async () => {
-      // Si la pestaña está oculta, nos detenemos y esperamos a que vuelva al
-      // primer plano (ver `visibilitychange` abajo); así evitamos mantener
-      // peticiones activas en segundo plano.
-      if (typeof document !== 'undefined' && document.hidden) {
-        return
-      }
+    const clearPoll = () => {
+      if (pollTimer != null) clearTimeout(pollTimer)
+      pollTimer = null
+    }
 
+    const refresh = async () => {
+      clearPoll()
+      if (!isCurrent() || document.hidden || pending) return
+      const request = new AbortController()
+      pending = request
+      const deadline = setTimeout(() => request.abort(), REQUEST_TIMEOUT_MS)
       try {
-        if (!accessToken || !activeServerId) {
-          snapshotRef.current = {}
-          flushMerged()
-        } else {
-          const data = await apiGetJson<VoiceParticipantsSnapshot>(
-            `/api/servers/${encodeURIComponent(activeServerId)}/voice-participants`,
-            accessToken,
-          )
-          if (!cancelled) {
-            snapshotRef.current = normalizeSnapshot(data.byChannel)
-            flushMerged()
-          }
+        const response = await fetch(resolveApiUrl(
+          `/api/servers/${encodeURIComponent(activeServerId)}/voice-participants`,
+        ), { headers: { Authorization: `Bearer ${accessToken}` }, cache: 'no-store', signal: request.signal })
+        if (!isCurrent() || request.signal.aborted) return
+        if ([401, 403, 404].includes(response.status)) {
+          forbidden = true
+          cached.clear()
+          publish()
+          return
         }
+        if (!response.ok) return
+        const payload = await response.json() as PresencePayload
+        if (!isCurrent() || request.signal.aborted) return
+        if (!payload?.byChannel || typeof payload.byChannel !== 'object' || Array.isArray(payload.byChannel)) return
+        forbidden = false
+        const unavailable = new Set(Array.isArray(payload.unavailableChannelIds) ? payload.unavailableChannelIds : [])
+        const allowed = new Set([...Object.keys(payload.byChannel), ...unavailable])
+        for (const channelId of cached.keys()) {
+          if (!allowed.has(channelId)) cached.delete(channelId)
+        }
+        const normalized = normalizeSnapshot(payload.byChannel)
+        const now = Date.now()
+        for (const [channelId, rows] of Object.entries(payload.byChannel)) {
+          if (!Array.isArray(rows) || unavailable.has(channelId)) continue
+          const rowById = new Map(rows.map((row) => [row?.identity, row]))
+          cached.set(channelId, {
+            lastSeenAt: now,
+            occupants: (normalized[channelId] || []).map((p) => ({
+              ...p, isMuted: rowById.get(p.userId)?.micMuted === true,
+            })),
+          })
+        }
+        publish()
       } catch {
-        // Silencioso: mantenemos presencia local si el snapshot remoto falla.
+        // Una caída no equivale a una sala vacía. Los datos previos caducan
+        // por separado y nunca se comparten entre cuentas o servidores.
       } finally {
-        if (!cancelled && !(typeof document !== 'undefined' && document.hidden)) {
-          timer = setTimeout(loop, POLL_INTERVAL_MS)
-        }
+        clearTimeout(deadline)
+        pending = null
+        if (isCurrent() && !document.hidden) pollTimer = setTimeout(refresh, POLL_INTERVAL_MS)
       }
     }
 
-    const onVisibility = () => {
-      if (cancelled) return
-      if (document.hidden) {
-        clear()
-      } else {
-        // Al volver, forzamos un refresco inmediato para recuperar cambios
-        // que hayan ocurrido mientras estábamos en background.
-        clear()
-        void loop()
+    const onVisibilityChange = () => {
+      if (document.hidden) clearPoll()
+      else {
+        publish()
+        void refresh()
       }
     }
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibility)
-    }
-
-    void loop()
+    publishRef.current = publish
+    refreshRef.current = () => { void refresh() }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    publish()
+    void refresh()
 
     return () => {
-      cancelled = true
-      clear()
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibility)
-      }
+      stopped = true
+      pending?.abort()
+      clearPoll()
+      if (expireTimer != null) clearTimeout(expireTimer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      publishRef.current = () => {}
+      refreshRef.current = () => {}
+      setOccupants({})
     }
-  }, [subscribe, accessToken, activeServerId, setVoiceChannelOccupants])
+  }, [subscribe, userId, accessToken, activeServerId])
+
+  useLayoutEffect(() => {
+    if (subscribe) publishRef.current()
+  }, [
+    subscribe, channels, activeVoiceChannelId, usernameFromProfile, usernameFallback,
+    localVoiceMuted, localCameraEnabled, localScreenShareEnabled,
+  ])
+
+  useLayoutEffect(() => {
+    if (subscribe) refreshRef.current()
+  }, [subscribe, activeVoiceChannelId])
 
   return occupants
 }

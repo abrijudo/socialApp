@@ -77,8 +77,6 @@ function rowToMessage(row: Record<string, unknown>, profile: Profile | null): Ch
   }
 }
 
-const membersRefGlobal = { current: [] as ServerMember[] }
-
 /**
  * Suscripción única a `public.messages` (sin filtro por canal): RLS decide
  * qué filas recibe el usuario. Así los canales que no están abiertos también
@@ -88,8 +86,6 @@ const membersRefGlobal = { current: [] as ServerMember[] }
  */
 export function useGlobalMessagesRealtime() {
   const accessToken = useAppStore((s) => s.accessToken)
-  const members = useAppStore((s) => s.members)
-  membersRefGlobal.current = members
 
   useEffect(() => {
     if (!accessToken) return
@@ -118,7 +114,7 @@ export function useGlobalMessagesRealtime() {
               const chId = String(row.channel_id)
               const authorId = String(row.author_id)
 
-              const profile = profileForAuthor(membersRefGlobal.current, authorId)
+              const profile = profileForAuthor(useAppStore.getState().members, authorId)
               const msg = rowToMessage(row, profile)
               const state = useAppStore.getState()
               state.appendChannelMessage(chId, msg)
@@ -153,9 +149,11 @@ export function useGlobalMessagesRealtime() {
               const row = payload.new as Record<string, unknown>
               if (!row?.id) return
 
-              const profile = profileForAuthor(membersRefGlobal.current, String(row.author_id))
+              const profile = profileForAuthor(useAppStore.getState().members, String(row.author_id))
               const msg = rowToMessage(row, profile)
-              const { reactions: _r, replyCount: _c, ...patch } = msg
+              const patch = { ...msg }
+              delete patch.reactions
+              delete patch.replyCount
               useAppStore.getState().updateMessage(String(row.id), patch)
             },
           )

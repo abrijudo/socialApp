@@ -233,7 +233,7 @@ export function ChatArea({ channelId, onAuthorClick }: ChatAreaProps) {
     st.setChannelMessagesLoadingOlder(channelId, true)
     try {
       const data = await apiGetJson<ChannelMessagesResponse>(
-        `/api/messages/${channelId}?limit=50&before=${encodeURIComponent(oldest.created_at)}`,
+        `/api/messages/${channelId}?limit=50&before=${encodeURIComponent(oldest.created_at)}&beforeId=${encodeURIComponent(oldest.id)}`,
         accessToken,
       )
       st.prependChannelMessages(channelId, data.messages ?? [], data.hasMore)

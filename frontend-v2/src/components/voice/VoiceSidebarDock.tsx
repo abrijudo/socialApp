@@ -1,10 +1,11 @@
 import { useMemo } from 'react'
 import { Loader2 } from 'lucide-react'
 import { VoiceControlBar } from '@/components/voice/VoiceControlBar'
-import { useVoiceConnection } from '@/components/voice/voiceConnectionContext'
+import { useVoiceConnection } from '@/components/voice/voiceConnectionState'
 import { useMatchMedia } from '@/hooks/useMatchMedia'
 import { useAppStore } from '@/store/useAppStore'
 import { cn } from '@/lib/utils'
+import { Button } from '@/components/ui/button'
 
 /**
  * Bloque inferior del sidebar (estilo Discord): estado de conexión y controles
@@ -14,7 +15,7 @@ import { cn } from '@/lib/utils'
 export function VoiceSidebarDock() {
   const activeVoiceChannelId = useAppStore((s) => s.activeVoiceChannelId)
   const channels = useAppStore((s) => s.channels)
-  const { liveKitReady, isLoading, error } = useVoiceConnection()
+  const { liveKitReady, isLoading, error, retry, leave } = useVoiceConnection()
   const mdUp = useMatchMedia('(min-width: 768px)')
 
   const channelName = useMemo(
@@ -29,9 +30,13 @@ export function VoiceSidebarDock() {
     return (
       <div
         className="border-border/60 bg-muted/80 border-t p-3 backdrop-blur-sm"
-        role="alert"
+
       >
-        <p className="text-destructive text-center text-xs leading-snug">{error}</p>
+        <p role="alert" className="text-destructive text-center text-xs leading-snug">{error}</p>
+        <div className="mt-2 flex justify-center gap-2">
+          <Button size="sm" onClick={retry}>Reintentar</Button>
+          <Button size="sm" variant="outline" onClick={leave}>Salir de voz</Button>
+        </div>
       </div>
     )
   }
@@ -54,10 +59,10 @@ export function VoiceSidebarDock() {
             </p>
           ) : null}
         </div>
-        <div className="text-muted-foreground flex items-center justify-center gap-2 py-2 text-xs">
+        <div role="status" className="text-muted-foreground flex items-center justify-center gap-2 py-2 text-xs">
           {isLoading ? (
             <>
-              <Loader2 className="text-primary size-4 shrink-0 animate-spin" aria-hidden />
+              <Loader2 className="text-primary size-4 shrink-0 motion-safe:animate-spin" aria-hidden />
               <span>Conectando a voz…</span>
             </>
           ) : (

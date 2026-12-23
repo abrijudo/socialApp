@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { Track } from 'livekit-client'
+import { LocalTrack, Track } from 'livekit-client'
 import { VoiceControlBar } from '@/components/voice/VoiceControlBar'
 
 const setMicrophoneEnabled = vi.fn()
@@ -10,6 +10,8 @@ const unpublishTrack = vi.fn()
 const publishTrack = vi.fn().mockResolvedValue(undefined)
 const getTrackPublication = vi.fn()
 const disconnect = vi.fn()
+let micEnabled = false
+let shareEnabled = false
 const setActiveVoiceChannelId = vi.fn()
 const setLocalVoiceMuted = vi.fn()
 const setLocalCameraEnabled = vi.fn()
@@ -51,9 +53,9 @@ vi.mock('@livekit/components-react/krisp', () => ({
 
 vi.mock('@livekit/components-react', () => ({
   useLocalParticipant: () => ({
-    isMicrophoneEnabled: false,
+    isMicrophoneEnabled: micEnabled,
     isCameraEnabled: false,
-    isScreenShareEnabled: false,
+    isScreenShareEnabled: shareEnabled,
     localParticipant: localParticipantMock,
   }),
   useRoomContext: () => ({ disconnect }),
@@ -87,6 +89,8 @@ function clickScreenShareButton(): void {
 describe('VoiceControlBar', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    micEnabled = false
+    shareEnabled = false
     unpublishTrack.mockResolvedValue(undefined)
     getTrackPublication.mockImplementation((source: unknown) => {
       if (source === Track.Source.Microphone) {
@@ -228,14 +232,47 @@ describe('VoiceControlBar', () => {
     expect(audioStop).not.toHaveBeenCalled()
   })
 
-  it('activa supresión de ruido IA con Krisp en micrófono local', async () => {
+  it('no activa el micrófono al pulsar el filtro IA estando silenciado', () => {
     render(<VoiceControlBar />)
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Activar supresión de ruido IA' }))
-    })
+    const filter = screen.getByRole('button', { name: 'Activar supresión de ruido IA' })
+    expect(filter).toBeDisabled()
+    fireEvent.click(filter)
+    expect(setMicrophoneEnabled).not.toHaveBeenCalled()
+  })
 
+  it('activa supresión de ruido IA con Krisp cuando el micrófono ya está abierto', async () => {
+    micEnabled = true
+    render(<VoiceControlBar />)
     await waitFor(() => {
       expect(setNoiseFilterEnabled).toHaveBeenCalledWith(true)
     })
+    expect(setMicrophoneEnabled).not.toHaveBeenCalled()
+  })
+
+  it('keeps the previous screen when capturing the new source fails', async () => {
+    shareEnabled = true
+    createLocalScreenShareTracks.mockRejectedValueOnce(new DOMException('Cancel', 'NotAllowedError'))
+    render(<VoiceControlBar />)
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Cambiar ventana o pantalla' })))
+    expect(createLocalScreenShareTracks).toHaveBeenCalledOnce()
+    expect(unpublishTrack).not.toHaveBeenCalled()
+  })
+
+  it('restores the previous source if the new capture cannot be published', async () => {
+    shareEnabled = true
+    const old = Object.create(LocalTrack.prototype) as LocalTrack
+    const stopOld = vi.fn()
+    Object.defineProperties(old, {
+      mediaStreamTrack: { value: { readyState: 'live' } },
+      source: { value: Track.Source.ScreenShare },
+      stop: { value: stopOld },
+    })
+    getTrackPublication.mockImplementation((source) => source === Track.Source.ScreenShare ? { track: old } : undefined)
+    publishTrack.mockRejectedValueOnce(new Error('Cannot send new source'))
+    render(<VoiceControlBar />)
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Cambiar ventana o pantalla' })))
+    expect(unpublishTrack).toHaveBeenCalledWith(old, false)
+    expect(publishTrack).toHaveBeenLastCalledWith(old, expect.anything())
+    expect(stopOld).not.toHaveBeenCalled()
   })
 })

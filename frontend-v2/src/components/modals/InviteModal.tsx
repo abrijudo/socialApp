@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useRef, useState } from 'react'
 import { Check, Copy, Loader2 } from 'lucide-react'
 import { apiPostJson } from '@/lib/api'
 import { Button } from '@/components/ui/button'
@@ -37,47 +37,35 @@ export function InviteModal({ isOpen, onClose, serverId }: InviteModalProps) {
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
 
-  useEffect(() => {
-    if (!isOpen || !serverId || !accessToken) {
-      setInviteUrl('')
-      setError(null)
-      setLoading(false)
-      setCopied(false)
-      return
-    }
+  const requestId = useRef(0)
+  const pendingRequest = useRef(false)
 
-    let cancelled = false
-    setInviteUrl('')
+  async function handleGenerate() {
+    if (!serverId || !accessToken || pendingRequest.current) return
+    const id = ++requestId.current
+    pendingRequest.current = true
+    setLoading(true)
     setError(null)
     setCopied(false)
-    setLoading(true)
-
-    void (async () => {
-      try {
-        const res = await apiPostJson<InvitationResponse>(
-          `/api/servers/${serverId}/invitations`,
-          accessToken,
-          { expiresInHours: 24 },
-        )
-        if (cancelled) return
-        const url =
-          typeof res.url === 'string' && res.url
-            ? res.url
-            : res.code
-              ? buildJoinUrl(res.code)
-              : ''
-        setInviteUrl(url)
-      } catch (e) {
-        if (!cancelled) setError((e as Error).message || 'No se pudo crear la invitación')
-      } finally {
-        if (!cancelled) setLoading(false)
+    try {
+      const res = await apiPostJson<InvitationResponse>(
+        `/api/servers/${serverId}/invitations`,
+        accessToken,
+        { expiresInHours: 24, maxUses: 5 },
+      )
+      if (requestId.current !== id) return
+      const url = res.url || (res.code ? buildJoinUrl(res.code) : '')
+      if (!url) throw new Error('El servidor no devolvió un enlace.')
+      setInviteUrl(url)
+    } catch (e) {
+      if (requestId.current === id) setError(e instanceof Error ? e.message : 'No se pudo crear la invitación.')
+    } finally {
+      if (requestId.current === id) {
+        pendingRequest.current = false
+        setLoading(false)
       }
-    })()
-
-    return () => {
-      cancelled = true
     }
-  }, [isOpen, serverId, accessToken])
+  }
 
   async function handleCopy() {
     if (!inviteUrl || !navigator.clipboard?.writeText) return
@@ -95,27 +83,38 @@ export function InviteModal({ isOpen, onClose, serverId }: InviteModalProps) {
     <Dialog
       open={isOpen}
       onOpenChange={(open) => {
-        if (!open) onClose()
+        if (!open) {
+          requestId.current += 1
+          pendingRequest.current = false
+          setLoading(false)
+          setInviteUrl('')
+          setError(null)
+          setCopied(false)
+          onClose()
+        }
       }}
     >
       <DialogContent className="sm:max-w-md" showCloseButton>
         <DialogHeader>
           <DialogTitle>Invitar al servidor</DialogTitle>
           <DialogDescription>
-            Comparte este enlace para que otras personas se unan. Caduca en 24 horas.
+            Crea un enlace para tus amigos. Caduca en 24 horas y admite hasta 5 personas nuevas.
           </DialogDescription>
         </DialogHeader>
 
         <div className="grid gap-3 py-2">
           {loading ? (
             <div className="text-muted-foreground flex items-center justify-center gap-2 py-6 text-sm">
-              <Loader2 className="size-5 animate-spin" aria-hidden />
+              <Loader2 className="size-5 motion-safe:animate-spin" aria-hidden />
               Generando invitación…
             </div>
-          ) : error ? (
-            <p className="text-destructive text-sm" role="alert">
-              {error}
-            </p>
+          ) : !inviteUrl ? (
+            <>
+              {error ? <p className="text-destructive text-sm" role="alert">{error}</p> : null}
+              <Button type="button" onClick={() => void handleGenerate()} disabled={!accessToken}>
+                {error ? 'Volver a intentar' : 'Crear enlace'}
+              </Button>
+            </>
           ) : (
             <>
               <Label htmlFor="invite-link" className="sr-only">

@@ -40,7 +40,7 @@ function mapParticipant(p) {
     let src = t.source;
     if (src != null && typeof src === 'object' && 'valueOf' in src) src = Number(src);
     if (isMicrophoneTrackSource(src)) {
-      micMuted = Boolean(t.muted);
+      micMuted = micMuted && Boolean(t.muted);
       continue;
     }
     if (isCameraTrackSource(src) && !t.muted) {
@@ -61,42 +61,75 @@ function mapParticipant(p) {
   };
 }
 
-/**
- * @param {string} serverId
- * @param {string[]} voiceChannelIds
- * @returns {Promise<Record<string, Array<{ identity: string, name: string, micMuted: boolean, hasCamera: boolean, hasScreenShare: boolean, isSpeaking: boolean }>>>}
- */
-async function listParticipantsByVoiceChannels(serverId, voiceChannelIds) {
-  const apiKey = process.env.LIVEKIT_API_KEY;
-  const apiSecret = process.env.LIVEKIT_API_SECRET;
-  const wsUrl = process.env.LIVEKIT_URL;
-  const out = {};
-  if (!apiKey || !apiSecret || !wsUrl || !serverId || !voiceChannelIds?.length) {
-    voiceChannelIds.forEach((id) => {
-      out[id] = [];
-    });
-    return out;
-  }
-  const host = wsUrlToHttpHost(wsUrl);
-  if (!host) {
-    voiceChannelIds.forEach((id) => {
-      out[id] = [];
-    });
-    return out;
-  }
-  const client = new RoomServiceClient(host, apiKey, apiSecret);
-  await Promise.all(
-    voiceChannelIds.map(async (channelId) => {
-      const room = `${serverId}:${channelId}`;
-      try {
-        const parts = await client.listParticipants(room);
-        out[channelId] = (parts || []).map(mapParticipant);
-      } catch (_) {
-        out[channelId] = [];
+const CACHE_TTL_MS = 4_000;
+const CACHE_LIMIT = 128;
+const MAX_CONCURRENCY = 6;
+const USER_ID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+function createVoicePresenceService({
+  now = Date.now,
+  createClient = () => {
+    const { LIVEKIT_API_KEY, LIVEKIT_API_SECRET, LIVEKIT_URL } = process.env;
+    const host = wsUrlToHttpHost(LIVEKIT_URL);
+    if (!host || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) return null;
+    return new RoomServiceClient(host, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, { requestTimeout: 3 });
+  },
+} = {}) {
+  const cache = new Map();
+  const inflight = new Map();
+
+  async function load(serverId, ids) {
+    const byChannel = {};
+    const unavailableChannelIds = [];
+    let client;
+    try {
+      client = createClient();
+    } catch { /* Treat configuration/provider failure as unavailable. */ }
+    if (!client) return { byChannel, unavailableChannelIds: ids };
+
+    let index = 0;
+    async function worker() {
+      while (index < ids.length) {
+        const channelId = ids[index++];
+        try {
+          const participants = await client.listParticipants(`${serverId}:${channelId}`);
+          if (!Array.isArray(participants)) throw new Error('Invalid LiveKit response');
+          byChannel[channelId] = participants
+            .filter((p) => p && USER_ID_PATTERN.test(p.identity) && p.state !== 3 && p.state !== 'DISCONNECTED')
+            .map(mapParticipant);
+        } catch (error) {
+          // A protocol-level "room not found" means no active room. Other errors
+          // (including generic proxy 404s) do not tell us who is in the room.
+          if (error?.status === 404 && error?.code === 'not_found') byChannel[channelId] = [];
+          else unavailableChannelIds.push(channelId);
+        }
       }
-    }),
-  );
-  return out;
+    }
+    await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENCY, ids.length) }, worker));
+    return { byChannel, unavailableChannelIds };
+  }
+
+  return async function listParticipantsByVoiceChannels(serverId, voiceChannelIds) {
+    const ids = [...new Set(voiceChannelIds || [])].sort();
+    if (!serverId || ids.length === 0) return { byChannel: {}, unavailableChannelIds: [] };
+
+    const key = JSON.stringify([serverId, ids]);
+    const entry = cache.get(key);
+    if (entry && entry.expiresAt > now()) return entry.value;
+    cache.delete(key);
+    if (inflight.has(key)) return inflight.get(key);
+
+    const job = load(serverId, ids).then((value) => {
+      if (value.unavailableChannelIds.length === 0) {
+        cache.set(key, { value, expiresAt: now() + CACHE_TTL_MS });
+        if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+      }
+      return value;
+    }).finally(() => inflight.delete(key));
+    inflight.set(key, job);
+    return job;
+  };
 }
 
-module.exports = { listParticipantsByVoiceChannels, wsUrlToHttpHost };
+const listParticipantsByVoiceChannels = createVoicePresenceService();
+module.exports = { createVoicePresenceService, listParticipantsByVoiceChannels, wsUrlToHttpHost };

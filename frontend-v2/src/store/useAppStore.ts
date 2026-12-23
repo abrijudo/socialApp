@@ -14,6 +14,7 @@ import { apiGetJson, fetchBootstrap } from '@/lib/api'
 import { getApiBaseUrl } from '@/lib/apiOrigin'
 import { isElectronAppShell } from '@/lib/electron'
 import { SOCIALAPP_USER_KEY } from '@/lib/constants'
+import { dropMatchingOptimistic, sortMessagesChronological } from '@/lib/messagePagination'
 import type {
   BootstrapPayload,
   Channel,
@@ -28,15 +29,6 @@ import type {
   ServerRole,
   VoiceOccupantsByChannel,
 } from '@/types/models'
-
-function sortMessagesChronological(list: ChannelMessage[]): ChannelMessage[] {
-  return [...list].sort((a, b) => {
-    const ta = new Date(a.created_at).getTime()
-    const tb = new Date(b.created_at).getTime()
-    if (ta !== tb) return ta - tb
-    return a.id.localeCompare(b.id)
-  })
-}
 
 export type {
   Profile,
@@ -172,7 +164,7 @@ export interface AppActions {
    * Se usa desde `onAuthStateChange`; no llames a `signOut` desde aquí.
    */
   syncWithSupabaseSession: (session: Session | null) => void
-  applyBootstrap: (payload: BootstrapPayload) => void
+  applyBootstrap: (payload: BootstrapPayload, options?: { preservePersonal?: boolean }) => void
   setActiveTextChannelId: (id: string | null) => void
   setActiveVoiceChannelId: (id: string | null) => void
   setActiveServerId: (id: string | null) => void
@@ -210,6 +202,13 @@ export interface AppActions {
   removeMessage: (id: string) => void
   updateDmMessage: (id: string, patch: Partial<ChannelMessage>) => void
   removeDmMessage: (id: string) => void
+  /** INSERT/DELETE de `message_reactions` (idempotente). */
+  applyMessageReaction: (
+    messageId: string,
+    userId: string,
+    emoji: string,
+    present: boolean,
+  ) => void
   setChannelsLoading: (v: boolean) => void
   setMembersLoading: (v: boolean) => void
   setOnlineUsers: (users: Record<string, 'online' | 'idle' | 'dnd'>) => void
@@ -324,6 +323,26 @@ function computeUnreadDmCount(
   return dmChannels.reduce((acc, d) => acc + (unreadCounts[d.id] ?? 0), 0)
 }
 
+const serverStorageKey = (userId: string) => 'socialapp:last-server:' + userId
+
+function readPreferredServerId(userId: string): string | undefined {
+  try {
+    const id = localStorage.getItem(serverStorageKey(userId))
+    return id && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ? id : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function persistPreferredServerId(userId: string, serverId: string | null): void {
+  if (!userId) return
+  try {
+    if (serverId) localStorage.setItem(serverStorageKey(userId), serverId)
+    else localStorage.removeItem(serverStorageKey(userId))
+  } catch {
+    // Switching servers remains possible when local storage is unavailable.
+  }
+}
 /** Evita dos `initializeSession` en paralelo (p. ej. React Strict Mode) y el aviso de lock de gotrue. */
 let sessionInitInFlight: Promise<void> | null = null
 
@@ -387,6 +406,7 @@ export const useAppStore = create<AppState & AppActions>()(
               set({
                 sessionInitializing: false,
                 needsUsername: true,
+                sessionError: ensured.warning ?? null,
                 initialBootDone: false,
               })
               return
@@ -406,7 +426,7 @@ export const useAppStore = create<AppState & AppActions>()(
 
             let bootstrap: BootstrapPayload
             try {
-              bootstrap = await fetchBootstrap(session.access_token, username)
+              bootstrap = await fetchBootstrap(session.access_token, username, { preferredServerId: readPreferredServerId(user.id) })
             } catch (err) {
               const msg = String((err as Error).message || '')
               if (/escogido|elige otro/i.test(msg)) {
@@ -524,8 +544,9 @@ export const useAppStore = create<AppState & AppActions>()(
     set({ ...initialState, needsUsername: true })
   },
 
-  applyBootstrap: (payload) => {
+  applyBootstrap: (payload, options) => {
     const server = payload.server && payload.server.id ? payload.server : null
+    persistPreferredServerId(get().userId, server?.id ?? null)
     const channels = (payload.channels || []).filter(Boolean)
     const dmChannels = Array.isArray(payload.dmChannels)
       ? payload.dmChannels.filter(Boolean)
@@ -533,7 +554,7 @@ export const useAppStore = create<AppState & AppActions>()(
     set((s) => ({
       profile: payload.profile ?? null,
       server,
-      servers: server ? [server] : [],
+      servers: Array.isArray(payload.servers) ? payload.servers.filter(Boolean) : server ? [server] : [],
       activeServerId: server?.id ?? null,
       role: payload.membership?.role ?? 'member',
       members: Array.isArray(payload.members) ? payload.members.filter(Boolean) : [],
@@ -545,10 +566,12 @@ export const useAppStore = create<AppState & AppActions>()(
       messagesLoadingByChannel: {},
       messagesHasMoreByChannel: {},
       messagesLoadingOlderByChannel: {},
+      ...(!options?.preservePersonal ? {
       dmMessagesByChannel: {},
       dmMessagesLoadingByChannel: {},
       dmMessagesHasMoreByChannel: {},
       dmMessagesLoadingOlderByChannel: {},
+      } : {}),
       typingUsernamesByChannel: {},
       replyingToMessage: null,
       dmChannels,
@@ -562,9 +585,11 @@ export const useAppStore = create<AppState & AppActions>()(
       localVoiceSpeaking: false,
       isVideoStageOpen: true,
       voiceRoomHasRenderableVideo: false,
+      ...(!options?.preservePersonal ? {
       friends: [],
       pendingRequests: { incoming: [], outgoing: [] },
       friendsListLoading: false,
+      } : {}),
       unreadDmCount: computeUnreadDmCount(dmChannels, s.unreadCounts),
     }))
   },
@@ -721,16 +746,8 @@ export const useAppStore = create<AppState & AppActions>()(
     set((s) => {
       let list = s.dmMessagesByChannel[dmChannelId] ?? []
       if (list.some((m) => m.id === msg.id)) return {}
-      if (!msg.id.startsWith('__local__') && msg.author_id === s.userId) {
-        list = list.filter(
-          (m) =>
-            !(
-              m.id.startsWith('__local__') &&
-              m.author_id === msg.author_id &&
-              m.body === msg.body &&
-              (m.parent_message_id ?? null) === (msg.parent_message_id ?? null)
-            ),
-        )
+      if (msg.author_id === s.userId) {
+        list = dropMatchingOptimistic(list, msg)
       }
       return {
         dmMessagesByChannel: {
@@ -780,6 +797,25 @@ export const useAppStore = create<AppState & AppActions>()(
             messagesByChannel: { ...s.messagesByChannel, [chId]: updated },
           }
         }
+      }
+      return {}
+    }),
+  applyMessageReaction: (messageId, userId, emoji, present) =>
+    set((s) => {
+      for (const [channelId, messages] of Object.entries(s.messagesByChannel)) {
+        const index = messages.findIndex((message) => message.id === messageId)
+        if (index < 0) continue
+        const message = messages[index]
+        const reactions = message.reactions ?? []
+        const matches = (reaction: { userId: string; emoji: string }) =>
+          reaction.userId === userId && reaction.emoji === emoji
+        if (reactions.some(matches) === present) return {}
+        const next = messages.slice()
+        next[index] = {
+          ...message,
+          reactions: present ? [...reactions, { userId, emoji }] : reactions.filter((reaction) => !matches(reaction)),
+        }
+        return { messagesByChannel: { ...s.messagesByChannel, [channelId]: next } }
       }
       return {}
     }),

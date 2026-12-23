@@ -343,7 +343,7 @@ html.dark[data-theme="purple"] {
 @layer components {
   .lux-app-bg {
     pointer-events: none;
-    position: fixed;
+    position: absolute;
     inset: 0;
     z-index: 0;
     background:
@@ -355,7 +355,7 @@ html.dark[data-theme="purple"] {
 
   .lux-grain {
     pointer-events: none;
-    position: fixed;
+    position: absolute;
     inset: 0;
     z-index: 1;
     opacity: 0.04;
